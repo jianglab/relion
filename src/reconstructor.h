@@ -28,18 +28,10 @@
 #include <src/euler.h>
 #include <src/time.h>
 #include <src/ml_model.h>
-#include <mutex>
 #include <src/jaz/single_particle/obs_model.h>
 #include <src/cache_init.h>
 #include <src/prefetch.h>
-#include <src/spatial_frequency_grid.h>
 #include <memory>
-
-enum SpatialFrequencyMode
-{
-	SPATIAL_FREQUENCY_MODE_S,
-	SPATIAL_FREQUENCY_MODE_S2
-};
 
 class Reconstructor
 {
@@ -49,7 +41,6 @@ public:
 
 	FileName fn_out, fn_sel, fn_img, fn_sym, fn_sub, fn_fsc, fn_debug, fn_noise, image_path;
 	FileName fn_cache;
-	bool do_s2_grid_diagnostic = false;
 
 	MetaDataTable DF;
 	ObservationModel obsModel;
@@ -80,9 +71,6 @@ public:
 	// Helical tubes (A; -1: not given) and the central part along Z (fraction) for imposing helical
 	// symmetry in real space, as relion_refine does
 	RFLOAT helical_outer_diameter = -1., helical_inner_diameter = -1., helical_z_percentage = 0.3;
-	int s2_ctf_oversampling_min = 2;
-	RFLOAT voltage_for_s2_ = -1.0;
-	bool s2_uniform_fill_ = false;
 
 	bool do_ctf, ctf_phase_flipped, only_flip_phases, intact_ctf_first_peak,
 	     do_fom_weighting, do_3d_rot, do_reconstruct_ctf, do_ewald, skip_weighting, skip_mask, do_debug,
@@ -96,7 +84,6 @@ public:
 	bool initGpuForRun(int box_sz, int rank);
 	long int random_subset_size;
 	int random_subset_seed;
-	SpatialFrequencyMode spatial_frequency_mode;
 
 	float padding_factor, mask_diameter;
 
@@ -143,12 +130,6 @@ public:
 
 protected:
     bool skip_cache_init_in_read_ = false;
-
-    std::map<long int, SpatialFrequencyGrid2D> s2_grid_cache_;
-    std::mutex s2_grid_mutex_;
-
-    void ensureS2GridCached(int myBoxSize, RFLOAT myPixelSize, RFLOAT s2_step);
-    const SpatialFrequencyGrid2D& getS2Grid(long int cache_key);
 
     // perform the gridding reconstruction
     void reconstruct();

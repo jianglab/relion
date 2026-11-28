@@ -15,7 +15,6 @@ set(RELION_UNIT_TEST_SOURCES
  test_group_size_tuner.cpp
  test_filament_groups.cpp
  test_ctf.cpp
- test_spatial_frequency_grid.cpp
  test_fft_nufft_consistency.cpp
  test_fftw.cpp
  test_metadata_table.cpp
@@ -27,11 +26,8 @@ set(RELION_UNIT_TEST_SOURCES
  test_ewald.cpp
  test_backprojector.cpp
  test_ewald_ctf_weight.cpp
- test_relion_finufft.cpp
  test_finufft_projector.cpp
  test_cryosparc_motion.cpp
- test_backprojector_nonuniform.cpp
- test_s2_vs_smode_consistency.cpp
     test_align_map_to_map.cpp
     test_class_alignment_particles.cpp
     test_pipeline_jobs.cpp
@@ -126,7 +122,7 @@ add_test(
 )
 
 # Also register per-tag test groups so individual suites can be filtered
-foreach(tag ctf s2grid s2hybrid fftw nufft metadata mda matrix2d zernike anisomag aberrations ewald backprojector smode ewald_ctf_weight relion_finufft finufft_projector cryosparc unon s2smode alignmap pipeline select2d consensus filament prefetch ml_optimiser cleanup vparticles rectangular fused cache parhint slurm particle_order fftw_plans bulk_threads helix_symmetry helix_coords gpu_reconstruct gpu_switch pinned_pool gpu_signif_select pair_list lazy_cache rank_launcher gp_motion_fit mem_tiff)
+foreach(tag ctf fftw nufft metadata mda matrix2d zernike anisomag aberrations ewald backprojector ewald_ctf_weight finufft_projector cryosparc alignmap pipeline select2d consensus filament prefetch ml_optimiser cleanup vparticles rectangular fused cache parhint slurm particle_order fftw_plans bulk_threads helix_symmetry helix_coords gpu_reconstruct gpu_switch pinned_pool gpu_signif_select pair_list lazy_cache rank_launcher gp_motion_fit mem_tiff)
     add_test(
         NAME unit_${tag}
         COMMAND relion_unit_tests [${tag}]

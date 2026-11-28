@@ -25,7 +25,6 @@
 #include "src/virtual_particles.h"
 #include "src/fftw_rect.h"
 
-#include "src/spatial_frequency_grid.h"
 #include "src/relion_finufft.h"
 
 #include <complex>
@@ -39,177 +38,6 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
-#ifdef S2_PROFILE
-#include <chrono>
-#endif
-
-namespace
-{
-
-constexpr RFLOAT TWO_PI = 2.0 * PI;
-
-#ifdef S2_PROFILE
-using Clock = std::chrono::high_resolution_clock;
-
-struct S2Profile {
-	long long ns_read_img = 0;
-	long long ns_fft = 0;
-	long long ns_ctf_precomp = 0;
-	long long ns_ewald_precomp = 0;
-	long long ns_grid_ensure = 0;
-	long long ns_finufft = 0;
-	long long ns_shift_jac = 0;
-	long long ns_dc_zero = 0;
-	long long ns_bilinear = 0;
-	long long ns_ctf_analytical = 0;
-
-	long long ns_backproject = 0;
-	long long ns_total = 0;
-	int count = 0;
-	bool is_ewald = false;
-	int nk = 0;
-	int boxsize = 0;
-
-	void accumulate(const S2Profile& o) {
-		ns_read_img += o.ns_read_img;
-		ns_fft += o.ns_fft;
-		ns_ctf_precomp += o.ns_ctf_precomp;
-		ns_ewald_precomp += o.ns_ewald_precomp;
-		ns_grid_ensure += o.ns_grid_ensure;
-		ns_finufft += o.ns_finufft;
-		ns_shift_jac += o.ns_shift_jac;
-		ns_dc_zero += o.ns_dc_zero;
-		ns_bilinear += o.ns_bilinear;
-		ns_ctf_analytical += o.ns_ctf_analytical;
-		ns_backproject += o.ns_backproject;
-		ns_total += o.ns_total;
-		count += o.count;
-		if (o.count > 0) {
-			is_ewald = o.is_ewald;
-			nk = o.nk;
-			boxsize = o.boxsize;
-		}
-	}
-
-	void print(int rank) const {
-		auto ms = [](long long ns) { return (double)ns / 1e6; };
-		fprintf(stderr, "=== S2 PROFILE rank=%d n_particles=%d box=%d nk=%d ewald=%d ===\n",
-			rank, count, boxsize, nk, is_ewald ? 1 : 0);
-		if (count > 0) {
-			fprintf(stderr, " total_per_particle: %.3f ms\n", ms(ns_total / count));
-			fprintf(stderr, " read_img: %.3f ms\n", ms(ns_read_img / count));
-			fprintf(stderr, " fft: %.3f ms\n", ms(ns_fft / count));
-			fprintf(stderr, " ctf_precomp: %.3f ms\n", ms(ns_ctf_precomp / count));
-			fprintf(stderr, " ewald_precomp: %.3f ms\n", ms(ns_ewald_precomp / count));
-			fprintf(stderr, " grid_ensure: %.3f ms\n", ms(ns_grid_ensure / count));
-			fprintf(stderr, " finufft: %.3f ms\n", ms(ns_finufft / count));
-			fprintf(stderr, " shift_jacobian: %.3f ms\n", ms(ns_shift_jac / count));
-			fprintf(stderr, " dc_zero: %.3f ms\n", ms(ns_dc_zero / count));
-			fprintf(stderr, " bilinear_interp: %.3f ms\n", ms(ns_bilinear / count));
-			fprintf(stderr, " ctf_analytical: %.3f ms\n", ms(ns_ctf_analytical / count));
-			fprintf(stderr, " backproject: %.3f ms\n", ms(ns_backproject / count));
-		} else {
-			fprintf(stderr, " (no particles profiled)\n");
-		}
-		fprintf(stderr, "=== END S2 PROFILE ===\n");
-		fflush(stderr);
-	}
-};
-
-static thread_local S2Profile tls_s2_profile;
-#endif
-
-SpatialFrequencyMode parseSpatialFrequencyMode(const std::string& mode)
-{
-	if (mode == "s")
-	{
-		return SPATIAL_FREQUENCY_MODE_S;
-	}
-
-	if (mode == "s2")
-	{
-		return SPATIAL_FREQUENCY_MODE_S2;
-	}
-
-	REPORT_ERROR("ERROR: --spatial_frequency_mode must be either 's' or 's2'.");
-	return SPATIAL_FREQUENCY_MODE_S;
-}
-
-
-
-
-void extractCartesianSamplesAndWeightsFromSPath(const MultidimArray<Complex>& F2D,
-	                                            const MultidimArray<RFLOAT>& Fctf,
-	                                            bool do_ctf,
-	                                            bool ctf_premultiplied,
-	                                            bool do_fom_weighting,
-	                                            RFLOAT fom,
-	                                            std::vector<Complex>& samples,
-	                                            std::vector<RFLOAT>& weights)
-{
-	const int size = YSIZE(F2D);
-	const int sh = XSIZE(F2D);
-
-	samples.clear();
-	weights.clear();
-	samples.reserve(size * sh);
-	weights.reserve(size * sh);
-
-	for (int i = 0; i < size; i++)
-	{
-		const int first_x = (i < sh) ? 0 : 1;
-
-		for (int x = first_x; x < sh; x++)
-		{
-			Complex val = DIRECT_A2D_ELEM(F2D, i, x);
-			RFLOAT w = 1.0;
-
-			if (do_ctf)
-			{
-				const RFLOAT ctf_value = DIRECT_A2D_ELEM(Fctf, i, x);
-				if (!ctf_premultiplied)
-				{
-					val *= ctf_value;
-				}
-				w *= ctf_value * ctf_value;
-			}
-
-			if (do_fom_weighting)
-			{
-				val *= fom;
-				w *= fom;
-			}
-
-			samples.push_back(val);
-			weights.push_back(w);
-		}
-	}
-
-	if (!samples.empty())
-	{
-		samples[0] = Complex(0.0, 0.0);
-	}
-}
-
-void applyFourierShiftToSamples(std::vector<Complex>& samples,
-	                            const SpatialFrequencyGrid2D& grid,
-	                            const Matrix1D<RFLOAT>& trans,
-	                            int size)
-{
-	if (ABS(XX(trans)) < XMIPP_EQUAL_ACCURACY && ABS(YY(trans)) < XMIPP_EQUAL_ACCURACY)
-	{
-		return;
-	}
-
-	for (long int idx = 0; idx < (long int)samples.size(); idx++)
-	{
-		const RFLOAT phase = (RFLOAT)(-TWO_PI * (grid.sample_x[idx] * XX(trans) + grid.sample_y[idx] * YY(trans)) / size);
-		const Complex shift(cos(phase), sin(phase));
-		samples[idx] *= shift;
-	}
-}
-
-}
 
 void Reconstructor::read(int argc, char **argv)
 {
@@ -225,11 +53,6 @@ void Reconstructor::read(int argc, char **argv)
 	subset = textToInteger(parser.getOption("--subset", "Subset of images to consider (1: only reconstruct half1; 2: only half2; other: reconstruct all)", "-1"));
 	chosen_class = textToInteger(parser.getOption("--class", "Consider only this class (-1: use all classes)", "-1"));
 	angpix  = textToFloat(parser.getOption("--angpix", "Pixel size in the reconstruction (take from first optics group by default)", "-1"));
-	spatial_frequency_mode = parseSpatialFrequencyMode(parser.getOption("--spatial_frequency_mode", "Spatial-frequency sampling mode for reconstruction ('s' for the current Cartesian frequency grid; 's2' for signed s^2 Cartesian sampling)", "s"));
-s2_ctf_oversampling_min = textToInteger(parser.getOption("--s2_ctf_oversampling_min",
-            "For --spatial_frequency_mode s2: minimum number of s2 samples per CTF oscillation (0 = no fill/Cartesian-only, default 2)", "2"));
-	do_s2_grid_diagnostic = parser.checkOption("--save_s2_grid_diagnostic", "Save s2 grid diagnostic data and plot script");
-	s2_uniform_fill_ = parser.checkOption("--s2_uniform_fill", "For --spatial_frequency_mode s2: use uniform 2x fill (all half-grid positions, equivalent to 2x real-space padding) instead of adaptive s2 oversampling");
 	do_half1 = parser.checkOption("--do_half1", "Reconstruct half-1 map (subset 1)");
 	do_half2 = parser.checkOption("--do_half2", "Reconstruct half-2 map (subset 2)");
 	do_alldata = parser.checkOption("--do_alldata", "Reconstruct full map from all data");
@@ -442,8 +265,8 @@ void Reconstructor::initialise()
 			long int imgno_dummy;
 			if (!fused_direct)
 				fn_img.decompose(imgno_dummy, fn_stack);
-			if (do_ewald || newbox > 0 || spatial_frequency_mode == SPATIAL_FREQUENCY_MODE_S2 || fn_sub != "" || fn_noise != "" || read_weights)
-				REPORT_ERROR("ERROR: --fused_extract cannot be combined with --ewald, --newbox, --spatial_frequency_mode s2, --subtract, --reconstruct_noise or --read_weights.");
+			if (do_ewald || newbox > 0 || fn_sub != "" || fn_noise != "" || read_weights)
+				REPORT_ERROR("ERROR: --fused_extract cannot be combined with --ewald, --newbox, --subtract, --reconstruct_noise or --read_weights.");
 			if (!do_ignore_optics && (obsModel.hasEvenZernike || obsModel.hasOddZernike || obsModel.hasMagMatrices || obsModel.hasMultipleMtfs))
 				REPORT_ERROR("ERROR: --fused_extract does not support optics groups with higher-order aberrations, anisotropic magnification or several MTFs yet.");
 			if (fused_direct)
@@ -566,85 +389,6 @@ void Reconstructor::initialise()
 
 	if (isRect())
 		checkRectSupport();
-
-	if (spatial_frequency_mode == SPATIAL_FREQUENCY_MODE_S2)
-	{
-		if (data_dim != 2)
-		{
-			REPORT_ERROR("ERROR: --spatial_frequency_mode s2 is currently only supported for 2D particle images.");
-		}
-
-		if (do_reconstruct_ctf)
-		{
-			REPORT_ERROR("ERROR: --spatial_frequency_mode s2 is not yet supported for --reconstruct_ctf.");
-		}
-
-		if (fn_sub != "")
-		{
-			REPORT_ERROR("ERROR: --spatial_frequency_mode s2 is not yet supported together with --subtract.");
-		}
-
-		if (fn_noise != "")
-		{
-			REPORT_ERROR("ERROR: --spatial_frequency_mode s2 is not yet supported for --reconstruct_noise.");
-		}
-
-		if (read_weights)
-		{
-			REPORT_ERROR("ERROR: --spatial_frequency_mode s2 is not yet supported together with --read_weights.");
-		}
-
-#ifndef RELION_USE_FINUFFT
-		REPORT_ERROR("ERROR: --spatial_frequency_mode s2 requires a build configured with -DRELION_USE_FINUFFT=ON.");
-#endif
-	}
-
-	// Print defocus statistics and cache s2 grids for CTF oversampling
-	if (spatial_frequency_mode == SPATIAL_FREQUENCY_MODE_S2 && s2_ctf_oversampling_min > 0)
-	{
-		if (!do_ignore_optics && obsModel.opticsMdt.containsLabel(EMDL_CTF_VOLTAGE))
-		{
-			obsModel.opticsMdt.getValue(EMDL_CTF_VOLTAGE, voltage_for_s2_, 0);
-		}
-
-		if (voltage_for_s2_ > 0.0 && DF.containsLabel(EMDL_CTF_DEFOCUSU) && verb > 0)
-		{
-			std::vector<RFLOAT> defoci;
-			DF.firstObject();
-			for (long int p = 0; p < DF.numberOfObjects(); p++)
-			{
-				RFLOAT du, dv;
-				DF.getValue(EMDL_CTF_DEFOCUSU, du);
-				DF.getValue(EMDL_CTF_DEFOCUSV, dv);
-				if (du > 0.0 && dv > 0.0)
-					defoci.push_back(std::max(du, dv));
-				DF.nextObject();
-			}
-			DF.firstObject();
-
- if (!defoci.empty())
- {
- std::sort(defoci.begin(), defoci.end());
- RFLOAT dmin = defoci.front();
- RFLOAT dmax = defoci.back();
- RFLOAT dmean = 0.0;
- for (auto d : defoci) dmean += d;
- dmean /= defoci.size();
- RFLOAT dmedian = defoci[defoci.size() / 2];
-			printS2CtfOversamplingStats(output_boxsize / 2, angpix,
-				dmin, dmean, dmedian, dmax,
-				s2_ctf_oversampling_min, voltage_for_s2_);
-
-			if (do_s2_grid_diagnostic)
-			{
-				FileName diag_prefix = fn_out.withoutExtension() + "_s2_grid_diag";
-				writeS2GridDiagnostic(output_boxsize, angpix, voltage_for_s2_,
-					dmin, dmean, dmedian, dmax,
-					s2_ctf_oversampling_min, diag_prefix);
-			}
-		}
-	}
-	}
 
 }
 
@@ -827,49 +571,12 @@ void Reconstructor::readDebugArrays()
 	output_boxsize = debug_ori_size;
 }
 
-static long int packS2GridKey(int box_size, int int_step)
-{
-    return ((long int)box_size << 20) | (int_step + 1);
-}
-
-void Reconstructor::ensureS2GridCached(int myBoxSize, RFLOAT myPixelSize, RFLOAT s2_step)
-{
-    int int_step = (s2_step > 0) ? ROUND(s2_step) : -1;
-    long int key = packS2GridKey(myBoxSize, int_step);
-    {
-        std::lock_guard<std::mutex> lock(s2_grid_mutex_);
-        auto it = s2_grid_cache_.find(key);
-        if (it != s2_grid_cache_.end())
-            return;
-    }
-
-	SpatialFrequencyGrid2D grid = makeAdaptiveS2HybridGrid2D(myBoxSize, nullptr, s2_step);
-
-	computeBilinearCoeffs(grid);
-
-    {
-        std::lock_guard<std::mutex> lock(s2_grid_mutex_);
-        s2_grid_cache_.emplace(key, std::move(grid));
-    }
-}
-
-const SpatialFrequencyGrid2D& Reconstructor::getS2Grid(long int cache_key)
-{
-    std::lock_guard<std::mutex> lock(s2_grid_mutex_);
-    auto it = s2_grid_cache_.find(cache_key);
-    if (it == s2_grid_cache_.end())
-        REPORT_ERROR("Reconstructor::getS2Grid: grid not found for key " + std::to_string(cache_key));
-    return it->second;
-}
-
 void Reconstructor::checkRectSupport() const
 {
 	const std::string prefix = "ERROR: rectangular particle images (" + std::to_string(rect_box_x) + " x " + std::to_string(rect_box_y)
 			+ ") are not supported together with ";
 	if (data_dim != 2)
 		REPORT_ERROR(prefix + "3D data.");
-	if (spatial_frequency_mode == SPATIAL_FREQUENCY_MODE_S2)
-		REPORT_ERROR(prefix + "--spatial_frequency_mode s2. Use the default s mode.");
 	if (do_ewald)
 		REPORT_ERROR(prefix + "--ewald.");
 	if (fn_sub != "")
@@ -912,9 +619,6 @@ struct ReconstructWorkerWs
 	Image<RFLOAT> img;
 	MultidimArray<Complex> F2D, Fsub, F2DP, F2DQ;
 	MultidimArray<RFLOAT> Fctf, FstMulti;
-	std::vector<Complex> nonuniformSamples;
-	std::vector<RFLOAT> nonuniformSampleWeight;
-	std::vector<RFLOAT> gamma_offsets;
 	explicit ReconstructWorkerWs(size_t max_open) : stacks(max_open) {}
 };
 static thread_local ReconstructWorkerWs *tls_rec_ws = NULL;
@@ -994,10 +698,9 @@ void Reconstructor::backproject(int rank, int size)
 		my_parts.assign(order.begin() + cut[rank], order.begin() + cut[rank + 1]);
 	}
 
-	// (the paths that add to the map directly, not through tls_bp_slot, are all excluded here: S2, fn_sub, Ewald)
+	// (the paths that add to the map directly, not through tls_bp_slot, are all excluded here: fn_sub, Ewald)
 	const char *env_planes = getenv("RELION_RECONSTRUCT_PLANES");
 	const bool by_planes = nr_threads > 1 && ref_dim == 3 && data_dim == 2 && !isRect() && !do_ewald && fn_sub == ""
-	                       && spatial_frequency_mode != SPATIAL_FREQUENCY_MODE_S2
 	                       && (interpolator == TRILINEAR || interpolator == NEAREST_NEIGHBOUR)
 	                       && !(env_planes != NULL && std::string(env_planes) == "0");
 
@@ -1195,13 +898,6 @@ void Reconstructor::backproject(int rank, int size)
 
         if (verb > 0)
                 progress_bar(nr_parts);
-
-	if (spatial_frequency_mode == SPATIAL_FREQUENCY_MODE_S2)
-	{
-#ifdef S2_PROFILE
-		tls_s2_profile.print(rank);
-#endif
-	}
 }
 
 void Reconstructor::backprojectOneParticle(long int p)
@@ -1319,22 +1015,6 @@ MultidimArray<Complex> &F2DQ = tls_rec_ws ? tls_rec_ws->F2DQ : local_F2DQ;
 FileName fn_img;
 Image<RFLOAT> local_img;
 Image<RFLOAT> &img = tls_rec_ws ? tls_rec_ws->img : local_img;
-std::vector<Complex> local_nonuniformSamples;
-std::vector<RFLOAT> local_nonuniformSampleWeight;
-std::vector<Complex> &nonuniformSamples = tls_rec_ws ? tls_rec_ws->nonuniformSamples : local_nonuniformSamples;
-std::vector<RFLOAT> &nonuniformSampleWeight = tls_rec_ws ? tls_rec_ws->nonuniformSampleWeight : local_nonuniformSampleWeight;
-std::vector<RFLOAT> local_gamma_offsets;
-std::vector<RFLOAT> &gamma_offsets = tls_rec_ws ? tls_rec_ws->gamma_offsets : local_gamma_offsets;
-bool use_nonuniform_s2 = (spatial_frequency_mode == SPATIAL_FREQUENCY_MODE_S2);
-const bool skip_cartesian_for_s2 = (use_nonuniform_s2 && !do_ewald && !do_reconstruct_ctf &&
-                                    fn_noise == "" && !do_fused_extract && data_dim == 2);
-#ifdef S2_PROFILE
-	auto t_s2_read = Clock::now();
-	auto t_s2_fft = Clock::now();
-	auto t_s2_ctf = Clock::now();
-	auto t_s2_ewald = Clock::now();
-	(void)t_s2_read; (void)t_s2_fft; (void)t_s2_ctf; (void)t_s2_ewald;
-#endif
 
         if (!do_reconstruct_ctf && fn_noise == "" && do_fused_extract)
         {
@@ -1395,9 +1075,6 @@ const bool skip_cartesian_for_s2 = (use_nonuniform_s2 && !do_ewald && !do_recons
                 else
                 {
 DF.getValue(EMDL_IMAGE_NAME, fn_img, p);
-#ifdef S2_PROFILE
-			t_s2_read = Clock::now();
-#endif
 			if (tls_rec_ws && data_dim == 2 && fn_img.contains("@"))
 			{
 				long int img_no;
@@ -1414,30 +1091,15 @@ DF.getValue(EMDL_IMAGE_NAME, fn_img, p);
 			}
 		}
 		img().setXmippOrigin();
-#ifdef S2_PROFILE
-		t_s2_fft = Clock::now();
-#endif
-		if (!skip_cartesian_for_s2)
-		{
-			transformer.FourierTransform(img(), F2D);
-			CenterFFTbySign(F2D);
-#ifdef S2_PROFILE
-			if (use_nonuniform_s2) t_s2_ctf = Clock::now();
-#endif
+		transformer.FourierTransform(img(), F2D);
+		CenterFFTbySign(F2D);
 
-			if (ABS(XX(trans)) > 0. || ABS(YY(trans)) > 0. || ABS(ZZ(trans)) > 0. ) // ZZ(trans) is 0 in case data_dim=2
-			{
-				if (isRect())
-					shiftImageInFourierTransformRect(F2D, F2D, rect_box_x, rect_box_y, 1., XX(trans), YY(trans), 0.);
-				else
-					shiftImageInFourierTransform(F2D, F2D, XSIZE(img()), XX(trans), YY(trans), ZZ(trans));
-			}
-		}
-		else
+		if (ABS(XX(trans)) > 0. || ABS(YY(trans)) > 0. || ABS(ZZ(trans)) > 0. ) // ZZ(trans) is 0 in case data_dim=2
 		{
-#ifdef S2_PROFILE
-			t_s2_ctf = Clock::now();
-#endif
+			if (isRect())
+				shiftImageInFourierTransformRect(F2D, F2D, rect_box_x, rect_box_y, 1., XX(trans), YY(trans), 0.);
+			else
+				shiftImageInFourierTransform(F2D, F2D, XSIZE(img()), XX(trans), YY(trans), ZZ(trans));
 		}
 	}
 	else
@@ -1464,14 +1126,11 @@ DF.getValue(EMDL_IMAGE_NAME, fn_img, p);
 		}
 	}
 
-	if (!skip_cartesian_for_s2)
-	{
-		Fctf.resize(F2D);
-		Fctf.initConstant(1.);
-	}
+	Fctf.resize(F2D);
+	Fctf.initConstant(1.);
 
 	// Apply CTF if necessary
-	if (!skip_cartesian_for_s2 && (do_ctf || do_reconstruct_ctf))
+	if (do_ctf || do_reconstruct_ctf)
 	{
 
 		// Also allow 3D CTF correction here
@@ -1574,9 +1233,6 @@ DF.getValue(EMDL_IMAGE_NAME, fn_img, p);
                 // Ewald-sphere curvature correction
 if (do_ewald)
 	{
-#ifdef S2_PROFILE
-		if (use_nonuniform_s2) t_s2_ewald = Clock::now();
-#endif
 		applyCTFPandCTFQ(F2D, ctf, transformer, F2DP, F2DQ, skip_mask);
 
 		if (!skip_weighting)
@@ -1588,288 +1244,11 @@ if (do_ewald)
 		// Also calculate the radius of the Ewald sphere (in pixels)
 		r_ewald_sphere = myBoxSize * myPixelSize / ctf.lambda;
 	}
-	else if (use_nonuniform_s2)
-	{
-#ifdef S2_PROFILE
-		t_s2_ewald = Clock::now();
-#endif
-	}
         }
         }
-else if (use_nonuniform_s2)
-{
-#ifdef S2_PROFILE
-	t_s2_ctf = Clock::now();
-	t_s2_ewald = Clock::now();
-#endif
-}
 
         // Subtract reference projection
-if (use_nonuniform_s2)
-	{
-#ifdef S2_PROFILE
-		auto t_s2_total = Clock::now();
-		S2Profile prof;
-		prof.is_ewald = do_ewald;
-		prof.boxsize = myBoxSize;
-#endif
-
-                RFLOAT s2_step = -1.0;
-    if (s2_uniform_fill_)
-    {
-        s2_step = -2.0; // sentinel for uniform ns=2 fill
-    }
-    else if (voltage_for_s2_ > 0.0 && s2_ctf_oversampling_min > 0 && DF.containsLabel(EMDL_CTF_DEFOCUSU))
-    {
-        RFLOAT du, dv;
-        DF.getValue(EMDL_CTF_DEFOCUSU, du, p);
-        DF.getValue(EMDL_CTF_DEFOCUSV, dv, p);
-        RFLOAT defocus = std::max(du, dv);
-        if (defocus > 0.0)
-        {
-            int half = myBoxSize / 2;
-            s2_step = computeS2StepForCtfOversampling(half, myPixelSize,
-                defocus, s2_ctf_oversampling_min, voltage_for_s2_);
-        }
-    }
-                ensureS2GridCached(myBoxSize, myPixelSize, s2_step);
-                int int_step = (s2_step > 0) ? ROUND(s2_step) : -1;
-                long int grid_key = packS2GridKey(myBoxSize, int_step);
-const SpatialFrequencyGrid2D& s2_grid = getS2Grid(grid_key);
-#ifdef S2_PROFILE
-		prof.nk = (int)s2_grid.sample_x.size();
-#endif
-
-#ifdef RELION_USE_FINUFFT
-#ifdef S2_PROFILE
-		auto t0 = Clock::now();
-#endif
-		evaluateNonuniformFourierSamples2D(img(), s2_grid, nonuniformSamples);
-#ifdef S2_PROFILE
-		prof.ns_finufft = (Clock::now() - t0).count();
-#endif
-#endif
-
-#ifdef S2_PROFILE
-		auto t0_shift_jac = Clock::now();
-#endif
-		// FINUFFT was evaluated on the unshifted real-space image, so apply
-		// the image translation and the s^2 Jacobian afterwards.
-		// Fused single pass: Fourier shift (if nonzero) + Jacobian weight.
-		const bool hasShift = (ABS(XX(trans)) >= XMIPP_EQUAL_ACCURACY
-			|| ABS(YY(trans)) >= XMIPP_EQUAL_ACCURACY);
-		nonuniformSampleWeight = s2_grid.sample_weight;
-		const long int n_s2 = (long int)nonuniformSamples.size();
-		if (hasShift)
-		{
-			const RFLOAT inv_box = (RFLOAT)(-TWO_PI / (RFLOAT)myBoxSize);
-			const RFLOAT tx = XX(trans) * inv_box;
-			const RFLOAT ty = YY(trans) * inv_box;
-			for (long int idx = 0; idx < n_s2; idx++)
-			{
-				const RFLOAT phase = s2_grid.sample_x[idx] * tx + s2_grid.sample_y[idx] * ty;
-				RFLOAT sp, cp;
-#ifdef RELION_SINGLE_PRECISION
-				SINCOSF(phase, &sp, &cp);
-#else
-				SINCOS(phase, &sp, &cp);
-#endif
-				nonuniformSamples[idx] *= Complex(cp, sp) * nonuniformSampleWeight[idx];
-			}
-		}
-		else
-		{
-			for (long int idx = 0; idx < n_s2; idx++)
-				nonuniformSamples[idx] *= nonuniformSampleWeight[idx];
-		}
-#ifdef S2_PROFILE
-		prof.ns_shift_jac = (Clock::now() - t0_shift_jac).count();
-#endif
-
-{
-#ifdef S2_PROFILE
-			auto t0 = Clock::now();
-#endif
-			for (long int idx = 0; idx < (long int)nonuniformSamples.size(); idx++)
-			{
-				if (ABS(s2_grid.sample_x[idx]) < XMIPP_EQUAL_ACCURACY
-					&& ABS(s2_grid.sample_y[idx]) < XMIPP_EQUAL_ACCURACY)
-				{
-					nonuniformSamples[idx] = Complex(0.0, 0.0);
-					break;
-				}
-			}
-#ifdef S2_PROFILE
-			prof.ns_dc_zero = (Clock::now() - t0).count();
-#endif
-		}
-
-        if (do_ctf)
-        {
-if (do_ewald)
-		{
-#ifdef S2_PROFILE
-			auto t0_bilin = Clock::now();
-#endif
-			std::vector<Complex> nonuniformSamplesP(nonuniformSamples.size());
-                        std::vector<Complex> nonuniformSamplesQ(nonuniformSamples.size());
-
-                        for (long int idx = 0; idx < (long int)nonuniformSamples.size(); idx++)
-                        {
-                                const RFLOAT sx = s2_grid.sample_x[idx];
-                                const RFLOAT sy = s2_grid.sample_y[idx];
-                                const RFLOAT jac = s2_grid.sample_weight[idx];
-
-                                nonuniformSamplesP[idx] = sampleComplexFromFftwHalfBilinear(F2DP, sx, sy, myBoxSize) * jac;
-                                nonuniformSamplesQ[idx] = sampleComplexFromFftwHalfBilinear(F2DQ, sx, sy, myBoxSize) * jac;
-                                nonuniformSampleWeight[idx] = sampleRealFromFftwHalfBilinear(Fctf, sx, sy, myBoxSize) * jac;
-                        }
-
-                        if (do_fom_weighting)
-                        {
-                                for (long int idx = 0; idx < (long int)nonuniformSamples.size(); idx++)
-                                {
-                                        nonuniformSamplesP[idx] *= fom;
-                                        nonuniformSamplesQ[idx] *= fom;
-                                        nonuniformSampleWeight[idx] *= fom;
-                                }
-}
-#ifdef S2_PROFILE
-			prof.ns_bilinear = (Clock::now() - t0_bilin).count();
-#endif
-
-                        Matrix2D<RFLOAT> magMat;
-                        if (!do_ignore_optics && obsModel.hasMagMatrices)
-                        {
-                                magMat = obsModel.getMagMatrix(obsModel.getOpticsGroup(DF, p));
-                        }
-                        else
-                        {
-                                magMat = Matrix2D<RFLOAT>(2,2);
-                                magMat.initIdentity();
-                        }
-
-#ifdef S2_PROFILE
-			auto t0_bp = Clock::now();
-#endif
-			#pragma omp critical(backproject)
-			{
-				backprojector.backprojectNonuniform2Dto3D(nonuniformSamplesP, s2_grid.sample_x,
-					s2_grid.sample_y, A3D,
-					&nonuniformSampleWeight,
-					r_ewald_sphere, true, &magMat);
-				backprojector.backprojectNonuniform2Dto3D(nonuniformSamplesQ, s2_grid.sample_x,
-					s2_grid.sample_y, A3D,
-					&nonuniformSampleWeight,
-					r_ewald_sphere, false, &magMat);
-			}
-#ifdef S2_PROFILE
-			prof.ns_backproject = (Clock::now() - t0_bp).count();
-#endif
-
-#ifdef S2_PROFILE
-			prof.count = 1;
-			prof.ns_total = (Clock::now() - t_s2_total).count();
-			prof.ns_read_img = (t_s2_fft - t_s2_read).count();
-			prof.ns_fft = (t_s2_ctf - t_s2_fft).count();
-			prof.ns_ctf_precomp = (t_s2_ewald - t_s2_ctf).count();
-			prof.ns_ewald_precomp = (t_s2_total - t_s2_ewald).count();
-			tls_s2_profile.accumulate(prof);
-#endif
-
-	return;
-                }
-
-                // Apply the analytical 2D CTF directly at the actual s2 sample
-                // positions to both the data samples and their weights.
-#ifdef S2_PROFILE
-		auto t0_ctf = Clock::now();
-#endif
-		CTF ctf;
-                const std::vector<RFLOAT>* gamma_offsets_ptr = NULL;
-
-                if (do_ignore_optics)
-                {
-                        ctf.read(DF, DF, p);
-                }
-                else
-                {
-                        ctf.readByGroup(DF, &obsModel, p);
-
-                        const int optics_group = obsModel.getOpticsGroup(DF, p);
-
-                        // Match the s-path optics handling in sample space for nonuniform s2 points.
-                        applyObsModelPhaseCorrectionToSamples(nonuniformSamples, s2_grid, obsModel,
-                                optics_group, myBoxSize);
-                        applyObsModelMtfCorrectionToSamples(nonuniformSamples, s2_grid, obsModel,
-                                optics_group, myBoxSize);
-
-                        if (obsModel.hasEvenZernike)
-                        {
-                                evaluateSymmetricAberrationAtSamplePositions(gamma_offsets, s2_grid, obsModel, optics_group, myBoxSize);
-                                gamma_offsets_ptr = &gamma_offsets;
-                        }
-                }
-
-                // Fused single-pass: CTF evaluation at each exact s2 position,
-                // CTF application to sample/weight, and FOM weighting.
-                {
-                        const RFLOAT xs = (RFLOAT)myBoxSize * myPixelSize;
-                        for (long int idx = 0; idx < (long int)nonuniformSamples.size(); idx++)
-                        {
-                                const RFLOAT x = s2_grid.sample_x[idx] / xs;
-                                const RFLOAT y = s2_grid.sample_y[idx] / xs;
-                                const RFLOAT gamma_offset = (gamma_offsets_ptr != NULL)
-                                        ? (*gamma_offsets_ptr)[idx] : 0.0;
-
-                                const RFLOAT ctf_value = ctf.getCTF(x, y,
-                                        ctf_phase_flipped, only_flip_phases,
-                                        intact_ctf_first_peak, true, gamma_offset);
-
-                                if (!ctf_premultiplied)
-                                {
-                                        nonuniformSamples[idx] *= ctf_value;
-                                }
-                                nonuniformSampleWeight[idx] *= ctf_value * ctf_value;
-
-                                if (do_fom_weighting)
-                                {
-                                        nonuniformSamples[idx] *= fom;
-                                        nonuniformSampleWeight[idx] *= fom;
-                                }
-                        }
-}
-#ifdef S2_PROFILE
-		prof.ns_ctf_analytical = (Clock::now() - t0_ctf).count();
-#endif
-	}
-
-	{
-#ifdef S2_PROFILE
-		auto t0_bp = Clock::now();
-#endif
-		#pragma omp critical(backproject)
-		backprojector.backprojectNonuniform2Dto3D(nonuniformSamples, s2_grid.sample_x,
-			s2_grid.sample_y, A3D,
-			&nonuniformSampleWeight);
-#ifdef S2_PROFILE
-		prof.ns_backproject = (Clock::now() - t0_bp).count();
-#endif
-	}
-
-#ifdef S2_PROFILE
-		prof.count = 1;
-		prof.ns_total = (Clock::now() - t_s2_total).count();
-		prof.ns_read_img = (t_s2_fft - t_s2_read).count();
-		prof.ns_fft = (t_s2_ctf - t_s2_fft).count();
-		prof.ns_ctf_precomp = (t_s2_ewald - t_s2_ctf).count();
-		prof.ns_ewald_precomp = (t_s2_total - t_s2_ewald).count();
-		tls_s2_profile.accumulate(prof);
-#endif
-}
-
-
-        else if (fn_sub != "")
+        if (fn_sub != "")
 	{
 		Fsub.resize(F2D);
 		projector.get2DFourierTransform(Fsub, A3D);

@@ -3708,9 +3708,6 @@ void JobWindow::initialiseReconstruct3DWindow()
 
 	place("do_ctf_correction", TOGGLE_DEACTIVATE);
 	place("ctf_intact_first_peak", TOGGLE_DEACTIVATE);
-	place("spatial_frequency_mode", TOGGLE_DEACTIVATE);
-	place("s2_ctf_oversampling_min", TOGGLE_DEACTIVATE);
-	setupSpatialFrequencyGrayout();
 	guientries["do_ctf_correction"].cb_menu_i();
 	tab2->end();
 
@@ -4424,39 +4421,4 @@ void JobWindow::initialiseTomoExcludeTiltImagesWindow()
 
     place("cache_size", TOGGLE_DEACTIVATE);
     tab1->end();
-}
-
-void JobWindow::setupSpatialFrequencyGrayout()
-{
-	auto it_sfm = guientries.find("spatial_frequency_mode");
-	if (it_sfm == guientries.end())
-		return;
-	if (it_sfm->second.choice == NULL)
-		return;
-
-	it_sfm->second.choice->callback(cb_spatial_frequency_mode, this);
-	// Fire once to set initial s2_ctf_oversampling_min state
-	it_sfm->second.choice->do_callback();
-}
-
-void JobWindow::cb_spatial_frequency_mode(Fl_Widget* w, void* v)
-{
-	JobWindow* win = reinterpret_cast<JobWindow*>(v);
-	Fl_Choice* ch = reinterpret_cast<Fl_Choice*>(w);
-	const char* txt = ch->text();
-	if (txt != NULL)
-		win->guientries["spatial_frequency_mode"].inp->value(txt);
-
-	// Also enable/disable the s2_ctf_oversampling_min entry based on mode
-	auto it_s2 = win->guientries.find("s2_ctf_oversampling_min");
-	if (it_s2 != win->guientries.end())
-	{
-		bool is_s2 = (txt != NULL && strcmp(txt, "s2") == 0);
-		if (it_s2->second.slider != NULL)
-			is_s2 ? it_s2->second.slider->activate() : it_s2->second.slider->deactivate();
-		if (it_s2->second.inp != NULL)
-			is_s2 ? it_s2->second.inp->activate() : it_s2->second.inp->deactivate();
-		if (it_s2->second.help != NULL)
-			is_s2 ? it_s2->second.help->activate() : it_s2->second.help->deactivate();
-	}
 }

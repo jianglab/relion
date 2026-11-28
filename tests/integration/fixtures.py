@@ -850,7 +850,6 @@ def reconstruct_and_check_fsc(data_star, gt_file, size, angpix,
         str(relion_bin / "relion_reconstruct"),
         "--i", str(data_star),
         "--o", str(recon_mrc),
-        "--spatial_frequency_mode", "s2",
         "--ctf",
         "--angpix", str(angpix),
     ]

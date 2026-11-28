@@ -50,7 +50,7 @@ def _refine(relion_bin, relion_runner, data_dir, out_dir, extra_env, extra_args)
            "--ini_high", "40", "--ctf", "--particle_diameter", "25", "--flatten_solvent", "--zero_mask",
            "--oversampling", "1", "--healpix_order", "1", "--offset_range", "5", "--offset_step", "2",
            "--sym", "c1", "--norm", "--scale", "--j", "1", "--random_seed", "11",
-           "--spatial_frequency_mode", "s", "--pad", "1"] + extra_args
+           "--pad", "1"] + extra_args
     env = dict(os.environ)
     env["RELION_ASYNC_SERIAL"] = "0"  # on by default: the plain runs switch it off
     env.update(extra_env)

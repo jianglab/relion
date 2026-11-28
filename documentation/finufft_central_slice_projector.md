@@ -2,18 +2,15 @@
 
 This note records a survey of where RELION uses low-order (linear/trilinear)
 interpolation for image resampling, and lays out a concrete plan for
-extending the existing local FINUFFT integration (`relion_finufft.h/.cpp`,
-`spatial_frequency_grid.h/.cpp`) to cover the one major gap it currently
-does not reach: central-slice extraction from the 3D Fourier volume in
+extending the local FINUFFT integration (`relion_finufft.h/.cpp`) to cover
+central-slice extraction from the 3D Fourier volume in
 `Projector::project()`, used on every orientation-search iteration in 2D
 classification, 3D classification, and 3D auto-refine.
 
-The existing FINUFFT/`s2` work (author: Wen Jiang) is a **local addition on
-top of upstream RELION**, not something upstream ships. It is currently
-wired only into `reconstructor.cpp` and `apps/movie_reconstruct.cpp` — i.e.
-the standalone reconstruction path — and targets a different (related but
-distinct) problem: CTF-oscillation undersampling near Nyquist at high
-defocus, via an adaptive "s2" sampling grid keyed to CTF oscillation rate.
+*(Historical note: an earlier local `s2` nonuniform CTF-oversampling mode in
+`spatial_frequency_grid.h/.cpp`, `reconstructor.cpp`, and `apps/movie_reconstruct.cpp`
+has since been removed; pre-crop CTF premultiplication handles CTF delocalization at
+extraction/polishing time.)*
 
 ## 1. Survey: where interpolation happens
 
@@ -30,7 +27,7 @@ defocus, via an adaptive "s2" sampling grid keyed to CTF oscillation rate.
 | Cryo-ET / subtomogram averaging, real-space backprojection | `jaz/tomography/projection/real_backprojection.h:40` | `enum InterpolationType {Linear, Cubic}` — **cubic option exists** | The one place with a built-in non-linear alternative already. |
 | Cryo-ET / subtomogram averaging, Fourier-domain forward/central-slice projection | `jaz/tomography/projection/fwd_projection.h:111,152,197,265` (`Interpolation::linearXYZ_FftwHalf_complex`) | **Linear only**, no cubic/NUFFT option | The tomography analog of `Projector::project()`; same gap as SPA, and not even offered a cubic fallback. |
 | General interpolation library | `jaz/single_particle/interpolation.cpp` (`linearXY`, `linearFFTW2D`, `linear3D`, `linearFFTW3D`, `cubic1D`, `cubicXY`) and `jaz/single_particle/resampling_helper.h` (`upsample2D_linear`/`upsample2D_cubic`/`subsample2D_cubic`) | Both linear and cubic primitives exist | Cubic is available as a library primitive but is **not** wired into the main SPA `Projector`/`BackProjector`/`ml_optimiser` path. |
-| Existing local FINUFFT/`s2` work | `relion_finufft.h/.cpp`, `spatial_frequency_grid.h/.cpp` | FINUFFT type-2, **real-space image → nonuniform Fourier samples** (2D) | Targets CTF-oscillation undersampling in `reconstructor.cpp`/`movie_reconstruct.cpp` only. Does not touch `projector.cpp` or `ml_optimiser.cpp`. |
+| Earlier local FINUFFT/`s2` work (removed) | Previously `spatial_frequency_grid.h/.cpp` + `relion_finufft.h/.cpp` | FINUFFT type-2, **real-space image → nonuniform Fourier samples** (2D) | Previously targeted CTF-oscillation undersampling in `reconstructor.cpp`/`movie_reconstruct.cpp`; removed because CTF premultiplication handles delocalization at extraction time. |
 
 ## 2. The gap: `Projector::project()`
 
@@ -68,11 +65,9 @@ bilinear `_bilinear_gather`, corr 0.9998 against exact Fourier-shift ground
 truth, interpolation tax eliminated) — see `stella` repo
 `configs/relion_counting_movie_local.yaml` ROUND 4.
 
-This is a **different role for FINUFFT** than the existing `s2` work:
-`evaluateNonuniformFourierSamples2D()` goes real-space image → nonuniform
-Fourier samples (2D). What `project()` needs is Fourier volume →
-nonuniform Fourier samples on a plane (3D), i.e. a new function, not a
-reuse of the existing one.
+Note that central-slice extraction is a **different role for FINUFFT** than
+2D particle sampling: `Projector::project()` goes Fourier volume →
+nonuniform Fourier samples on a plane (3D).
 
 ### Complication: Hermitian half-volume storage
 
@@ -141,11 +136,8 @@ wholesale rewrite of the optimiser's control flow.
    per-pixel today and calls the new FINUFFT path instead of the inline
    trilinear stencil, when `interpolator == FINUFFT`.
 
-3. **Wire a CLI flag** to select it, e.g. extend the existing
-   `--spatial_frequency_mode` option (already read in `reconstructor.cpp`/
-   `movie_reconstruct.cpp` — check its argument parsing there and in
-   `ml_optimiser.cpp`'s own option parsing) or add a new
-   `--projector_finufft` flag threaded through to wherever `Projector`
+3. **Wire a CLI flag** (e.g. a `--projector_finufft` flag or env switch)
+   threaded through to wherever `Projector`
    objects are constructed with `TRILINEAR` today (`ml_optimiser.cpp`'s
    `PPref` initialization, `autopicker.cpp`, `particle_subtractor.cpp`).
    Default should remain `TRILINEAR` (off) until validated.
@@ -154,8 +146,7 @@ wholesale rewrite of the optimiser's control flow.
    part requiring the most judgment; read the surrounding loops at
    `ml_optimiser.cpp:6869,7562,7569,7903` first and restructure minimally.
 
-5. **Extend `tests/unit/test_relion_finufft.cpp`** with a unit test for
-   the new 3D function: build a small synthetic Fourier volume (e.g. a
+5. **Add a unit test** for the new 3D function: build a small synthetic Fourier volume (e.g. a
    known analytic object with a closed-form Fourier transform, or a
    discrete random volume compared against a brute-force DFT-sum ground
    truth at a handful of query points), and check the FINUFFT path

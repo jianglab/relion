@@ -62,7 +62,6 @@
 #include "src/helical_class_align.h"
 #include "src/fixed_class_initialisation.h"
 #include "src/class2d_consensus_metadata.h"
-#include "src/spatial_frequency_grid.h"
 #include "src/cache_manager.h"
 #include "src/cache_init.h"
 #include "src/align_map_to_map.h"

@@ -9707,8 +9707,6 @@ Therefore, look at the XMIPP Wiki for more details:  http://xmipp.cnb.csic.es/tw
 only be performed from the first peak of each CTF onward. This can be useful if the CTF model is inadequate at the lowest resolution. \
 Still, in general using higher amplitude contrast on the CTFs (e.g. 10-20%) often yields better results. \
 Therefore, this option is not generally recommended: try increasing amplitude contrast (in your input STAR file) first!");
-	joboptions["spatial_frequency_mode"] = JobOption("Spatial-frequency mode:", job_spatial_frequency_mode_options, 0, "Sampling mode for CTF handling in alignment; use 's2' to enable s^2 radial sampling in Fourier space.");
-	joboptions["s2_ctf_oversampling_min"] = JobOption("Min s2 samples per CTF oscillation:", 2, 0, 8, 1, "For s2 spatial-frequency mode: minimum number of s^2 samples per CTF oscillation. Higher values add more fill points in Fourier cells where CTF varies rapidly. 0 = Cartesian-only (no fill). Default 2.");
 
 
 	joboptions["do_ewald"] = JobOption("Use Ewald sphere correction?", false, "If set to Yes, correct for Ewald-sphere curvature (developmental).");
@@ -9793,11 +9791,6 @@ bool RelionJob::getCommandsReconstruct3DJob(std::string &outputname, std::vector
 		command += " --ctf";
 	if (joboptions["ctf_intact_first_peak"].getBoolean())
 		command += " --ctf_intact_first_peak";
-	if (joboptions["do_ctf_correction"].getBoolean() && joboptions["spatial_frequency_mode"].getString() == "s2")
-	{
-		command += " --spatial_frequency_mode s2";
-		command += " --s2_ctf_oversampling_min " + joboptions["s2_ctf_oversampling_min"].getString();
-	}
 	command += " --mask_diameter " + joboptions["mask_diameter"].getString();
 	command += " --sym " + joboptions["sym_name"].getString();
 	if (joboptions["do_ewald"].getBoolean())
