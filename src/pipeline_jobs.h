@@ -163,11 +163,6 @@ static const std::vector<std::string> job_ctffit_options{
 	"Per-particle"
 };
 
-static const std::vector<std::string> job_spatial_frequency_mode_options{
-	"s",
-	"s2"
-};
-
 static const std::vector<std::string> job_tomo_align_shiftonly_options{
 		"Entire micrographs",
 		"Only particles"

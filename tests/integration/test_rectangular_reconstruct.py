@@ -84,10 +84,9 @@ def test_box_z_sets_the_cuboid_depth(rect_dataset, relion_bin, relion_runner):
 @pytest.mark.integration
 @pytest.mark.parametrize("extra,message", [
     (["--ewald", "--mask_diameter", "20"], "ewald"),
-    (["--spatial_frequency_mode", "s2"], "s2"),
     (["--newbox", "16"], "newbox"),
     (["--reconstruct_ctf", "32"], "reconstruct_ctf"),
-], ids=["ewald", "s2", "newbox", "ctf"])
+], ids=["ewald", "newbox", "ctf"])
 def test_unsupported_options_are_refused(rect_dataset, relion_bin, relion_runner, extra, message):
     d, _, _ = rect_dataset
     r = reconstruct(relion_bin, relion_runner, d, extra, out="refused.mrc")

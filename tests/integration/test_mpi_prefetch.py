@@ -27,7 +27,6 @@ _COMMON_ARGS = [
     "--norm",
     "--scale",
     "--j", "2",
-    "--spatial_frequency_mode", "s",
 ]
 
 

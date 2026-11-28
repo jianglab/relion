@@ -238,7 +238,7 @@ remains the safer route.
 
 Limits: no dust removal; optics with Zernike aberrations,
 magnification matrices or several MTFs are refused; incompatible with
-`--ewald`, `--newbox`, `--spatial_frequency_mode s2`, `--subtract`,
+`--ewald`, `--newbox`, `--subtract`,
 `--reconstruct_noise`, `--read_weights`; needs FINUFFT. It is not bitwise
 identical to the unfused path (different arithmetic), so the contract of
 virtual particles still applies only to the image path. Refinement still needs
@@ -505,7 +505,7 @@ Limits found in validation and how each was resolved are tracked in
 Rect images (detected from the first image header) give a cuboid map of
 `ny` by `ny` by `nx` (x = y = image width (y), z = image length (x), the cuboid convention
 above); `--box_z` overrides the z size. Only the
-default s mode (grid, trilinear) is supported; `--spatial_frequency_mode s2`,
+standard Cartesian grid / trilinear path is supported;
 `--ewald`, `--subtract`, `--newbox`, `--reconstruct_ctf`, `--reconstruct_noise`,
 `--read_weights` and 3D data are refused with a clear message.
 

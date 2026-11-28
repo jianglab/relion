@@ -123,7 +123,7 @@ std::vector<Complex> evaluateNufftAtSamples(const MultidimArray<RFLOAT>& image,
 
 } // namespace
 
-TEST_CASE("FFT and NUFFT agree on identical Cartesian s-samples", "[fftw][nufft][smode]")
+TEST_CASE("FFT and NUFFT agree on identical Cartesian samples", "[fftw][nufft]")
 {
 #ifndef RELION_USE_FINUFFT
     SUCCEED("RELION_USE_FINUFFT=OFF: NUFFT consistency test skipped.");

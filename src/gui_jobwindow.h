@@ -115,8 +115,6 @@ public:
 private:
 
 	static void cb_menu_continue(Fl_Widget*, void*);
-	static void cb_spatial_frequency_mode(Fl_Widget*, void*);
-	void setupSpatialFrequencyGrayout();
 	inline void cb_menu_continue_i();
 
 
