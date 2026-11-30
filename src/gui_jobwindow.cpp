@@ -1187,6 +1187,12 @@ void JobWindow::initialiseCtffindWindow()
 
 	place("dast", TOGGLE_DEACTIVATE);
 
+	// Add a little spacer
+	current_y += STEPY/2;
+
+	// Only affects the logfile.pdf plot, so it may change when continuing
+	place("maxres_hist_limit", TOGGLE_LEAVE_ACTIVE);
+
 	tab1->end();
 
 	tab2->begin();

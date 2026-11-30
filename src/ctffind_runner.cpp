@@ -29,6 +29,83 @@
 #include "src/acc/hip/hip_mem_utils.h"
 #endif
 
+// Histogram of rlnCtfMaxResolution whose x-axis only spans [best value, limit).
+// All values worse than (>=) limit are counted together and drawn as one grey
+// outlier bar to the right of the limit, so a few failed fits (e.g. clamped at
+// 25 A) no longer squeeze the well-fitted micrographs into a couple of bins.
+// limit <= 0, or no value at/above it, gives the original full-range histogram.
+static void plotMaxResHistogram(MetaDataTable &MD, RFLOAT limit, CPlot2D *plot2D)
+{
+	std::vector<RFLOAT> histX, histY;
+	std::vector<RFLOAT> inliers;
+	long n_out = 0;
+	if (limit > 0.)
+	{
+		FOR_ALL_OBJECTS_IN_METADATA_TABLE(MD)
+		{
+			RFLOAT val;
+			MD.getValue(EMDL_CTF_MAXRES, val);
+			if (val < limit) inliers.push_back(val);
+			else n_out++;
+		}
+	}
+	if (limit <= 0. || n_out == 0 || inliers.size() < 2)
+	{
+		MD.columnHistogram(EMDL_CTF_MAXRES, histX, histY, 0, plot2D);
+		return;
+	}
+
+	// Bin the inliers over [min, limit), bin width from the Freedman-Diaconis rule
+	std::sort(inliers.begin(), inliers.end());
+	const long n = inliers.size();
+	const RFLOAT hist_min = inliers[0];
+	const RFLOAT range = limit - hist_min; // > 0, since all inliers < limit
+	const RFLOAT iqr = inliers[n * 3 / 4] - inliers[n / 4];
+	long nr_bin = 10;
+	if (iqr > 0.)
+		nr_bin = (long)std::ceil(range / (2. * iqr / std::cbrt((RFLOAT)n)));
+	nr_bin = XMIPP_MAX(1, XMIPP_MIN(nr_bin, 200));
+	const RFLOAT bin_width = range / nr_bin;
+
+	std::vector<long> hist(nr_bin, 0);
+	for (long i = 0; i < n; i++)
+	{
+		long ibin = (long)((inliers[i] - hist_min) / bin_width);
+		hist[XMIPP_MIN(ibin, nr_bin - 1)]++;
+	}
+	for (long i = 0; i < nr_bin; i++)
+	{
+		const RFLOAT x0 = hist_min + bin_width * i, x1 = x0 + bin_width;
+		histX.push_back(x0); histY.push_back(0.);
+		histX.push_back(x0); histY.push_back(hist[i]);
+		histX.push_back(x1); histY.push_back(hist[i]);
+		histX.push_back(x1); histY.push_back(0.);
+	}
+
+	// One outlier bar, separated from the limit by a small gap and wide enough to see
+	const RFLOAT out_width = XMIPP_MAX(bin_width, range / 15.);
+	const RFLOAT out_x0 = limit + 0.5 * out_width, out_x1 = out_x0 + out_width;
+	CDataSet outliers;
+	outliers.SetDatasetColor(0.5, 0.5, 0.5);
+	outliers.SetDrawMarker(false);
+	outliers.AddDataPoint(CDataPoint(out_x0, 0.));
+	outliers.AddDataPoint(CDataPoint(out_x0, n_out));
+	outliers.AddDataPoint(CDataPoint(out_x1, n_out));
+	outliers.AddDataPoint(CDataPoint(out_x1, 0.));
+
+	const std::string title = EMDL::label2Str(EMDL_CTF_MAXRES);
+	std::ostringstream limit_ss;
+	limit_ss << limit;
+	const std::string limit_str = limit_ss.str();
+	plot2D->SetTitle(" Histogram of " + title + ": " + integerToString(n_out) + " of " + integerToString(n + n_out)
+	                 + " worse than " + limit_str + " A (grey bar)");
+	plot2D->SetDrawLegend(false);
+	plot2D->AddDataSet(histX, histY);
+	plot2D->AddDataSet(outliers);
+	plot2D->SetXAxisTitle(title + " (grey: >= " + limit_str + " A)");
+	plot2D->SetYAxisTitle("# entries");
+}
+
 void CtffindRunner::read(int argc, char **argv, int rank)
 {
 	parser.setCommandLine(argc, argv);
@@ -42,6 +119,7 @@ void CtffindRunner::read(int argc, char **argv, int rank)
 	do_at_most = textToInteger(parser.getOption("--do_at_most", "Only process up to this number of (unprocessed) micrographs.", "-1"));
 	// Use a smaller squared part of the micrograph to estimate CTF (e.g. to avoid film labels...)
 	ctf_win =  textToInteger(parser.getOption("--ctfWin", "Size (in pixels) of a centered, squared window to use for CTF-estimation", "-1"));
+	maxres_hist_limit = textToFloat(parser.getOption("--maxres_hist_limit", "In logfile.pdf, limit the x-axis of the rlnCtfMaxResolution histogram to values better than this (in A); worse values are plotted together as a single outlier bar. Use <= 0 to plot the full range.", "10"));
 
     int tomo_section = parser.addSection("Tomography-specific parameters");
     localsearch_nominal_defocus_range = textToFloat(parser.getOption("--localsearch_nominal_defocus", "If positive, search defoci (+/-) around rlnTomoNominalDefocus (in A)", "10000."));
@@ -636,7 +714,7 @@ void CtffindRunner::joinCtffindResults()
 				std::vector<RFLOAT> histX, histY;
 				CPlot2D *plot2D=new CPlot2D("");
 				if (label == EMDL_CTF_ICERINGKURTOSIS) MDctf.columnHistogram(label,histX,histY,0, plot2D, -1, -1, 6);
-				else if (label == EMDL_CTF_MAXRES) MDctf.columnHistogram(label,histX,histY,0, plot2D, -1, 0., 10.);
+				else if (label == EMDL_CTF_MAXRES) plotMaxResHistogram(MDctf, maxres_hist_limit, plot2D);
 				else MDctf.columnHistogram(label,histX,histY,0, plot2D);
 				fn_eps = fn_eps_root + "_hist_" + EMDL::label2Str(label) + ".eps";
 				plot2D->OutputPostScriptPlot(fn_eps);

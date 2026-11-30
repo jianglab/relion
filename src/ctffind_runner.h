@@ -142,6 +142,9 @@ public:
     // Resolution band for Rafa's ice ring statistics
     RFLOAT ice_min, ice_max;
 
+	// logfile.pdf: x-axis limit (in A) for the rlnCtfMaxResolution histogram; worse values form one outlier bar (<= 0: full range)
+	RFLOAT maxres_hist_limit;
+
 	// Flag to only join results into a star file
 	bool do_only_join_results;
 

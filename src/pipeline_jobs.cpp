@@ -2498,6 +2498,8 @@ void RelionJob::initialiseCtffindJob()
 
 	joboptions["dast"] = JobOption("Amount of astigmatism (A):", 100, 0, 2000, 100,"CTFFIND's dAst parameter, GCTFs -astm parameter");
 
+	joboptions["maxres_hist_limit"] = JobOption("Histogram limit for CTF resolution (A):", 10, 0, 30, 1, "In logfile.pdf, the x-axis of the histogram of rlnCtfMaxResolution only covers micrographs with fits better than this resolution (in A). All worse fits are counted together and plotted as a single grey outlier bar to the right, so that a few failed fits (e.g. at 25 A) do not squeeze the good ones into a couple of bins. Use 0 to plot the full range. This only affects the plot, not the CTF estimation, and can be changed when continuing a job.");
+
 	// CTFFIND options
 
 	// Check for environment variable RELION_CTFFIND_EXECUTABLE
@@ -2575,6 +2577,7 @@ bool RelionJob::getCommandsCtffindJob(std::string &outputname, std::vector<std::
 	command += " --dFMax " + joboptions["dfmax"].getString();
 	command += " --FStep " + joboptions["dfstep"].getString();
 	command += " --dAst " + joboptions["dast"].getString();
+	command += " --maxres_hist_limit " + joboptions["maxres_hist_limit"].getString();
 
     if (is_tomo)
     {
