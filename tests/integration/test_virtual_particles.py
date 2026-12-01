@@ -583,6 +583,56 @@ def test_converter_keeps_stacks_it_cannot_reproduce(relion_bin, project):
     assert is_descriptor(stacks[1])         # the good one was converted
 
 
+def shift_recorded_coordinates(stack_star, fractions):
+    """Rewrite the coordinates an *_extract.star records for its particles:
+    fractions[k] is added to the pixel particle k was cut around (None: leave
+    it). The stack itself is untouched."""
+    text = stack_star.read_text().splitlines()
+    labels = [l.split()[0][4:] for l in text if l.startswith("_rln")]   # one loop: data_images
+    ix, iy = labels.index("CoordinateX"), labels.index("CoordinateY")
+    out, k = [], 0
+    for line in text:
+        f = line.split()
+        if len(f) == len(labels) and "@" in line:
+            if k < len(fractions) and fractions[k] is not None:
+                for i in (ix, iy):
+                    f[i] = f"{np.floor(float(f[i]) + 0.5) + fractions[k]:.6f}"
+            k += 1
+            line = " ".join(f)
+        out.append(line)
+    stack_star.write_text("\n".join(out) + "\n")
+
+
+def test_converter_reproduces_upstream_truncated_centres(relion_bin, project):
+    """Upstream relion_preprocess cut boxes around truncated coordinates (this
+    one rounds). Stacks cut that way must still be recognised and converted,
+    each stack wholly one way or the other."""
+    extract_job(relion_bin, project, "job014", ["--coord_list", "coords.star", "--extract_size", "56",
+                "--norm", "--bg_radius", "20", "--invert_contrast", "--float16"])
+    star = project / "Extract/job014/particles.star"
+    before = materialise(relion_bin, project, star, "before_trunc")
+    stars = sorted((project / "Extract/job014").rglob("*_extract.star"))
+    stacks = stack_files(project, "job014")
+    assert len(stars) == len(stacks) == 2
+
+    # mic001: what upstream would have recorded for these boxes. Every other
+    # particle sits .6 above the pixel it was cut around, so rounding misses it
+    # by a pixel and only truncation (of every particle) reproduces the stack
+    shift_recorded_coordinates(stars[0], [0.6, None, 0.6, None, 0.6, None])
+    # mic002: one particle cut as upstream would (.6), another as this version
+    # would (-.4: rounding finds it, truncation misses it). No single run of
+    # relion_preprocess cuts a stack like that, so it must be kept
+    shift_recorded_coordinates(stars[1], [0.6, -0.4])
+    mixed = stacks[1].read_bytes()
+
+    out = convert(relion_bin, project, "--convert")
+    assert "1 stacks (6 particles) reproduced at truncated centres" in out, out
+    assert "1 DIFFERENT" in out and "at truncated centres" in out, out
+    assert is_descriptor(stacks[0])
+    assert stacks[1].read_bytes() == mixed
+    assert np.array_equal(before, materialise(relion_bin, project, star, "after_trunc"))
+
+
 # ---------------------------------------------------------------------------
 # Helical segments (amyloid, tau, ...): normalised against a tube-shaped
 # background oriented by each segment's psi

@@ -167,7 +167,8 @@ void forget(const std::string& fn_vstack);
 std::string micrographChecksum(const std::string& fn_mic);
 
 /// Write a descriptor. `centres` are the whole-pixel particle centres the
-/// extraction windows around, i.e. rlnCoordinateX/Y after its truncation;
+/// extraction windows around: rlnCoordinateX/Y rounded (or, for stacks cut by
+/// an upstream relion_preprocess, truncated);
 /// storing those rather than the raw coordinates means text round-off in the
 /// STAR file can never move a particle by a pixel.
 /// For helical recipes `psi` holds each segment's in-plane angle (the tube
