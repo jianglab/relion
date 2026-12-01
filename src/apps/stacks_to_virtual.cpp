@@ -15,6 +15,14 @@
  * compared, pixel by pixel, with the stack on disk; only a stack reproduced
  * exactly is replaced. Without --convert nothing is written at all.
  *
+ * Upstream relion_preprocess cuts each box around the truncated coordinate,
+ * this one around the rounded coordinate; the two differ by a pixel when a
+ * coordinate's fraction is .5 or more. A stack not reproduced at its rounded
+ * centres is therefore tried again at its truncated ones. One run of
+ * relion_preprocess cuts every particle of a stack the same way, so one of the
+ * two must reproduce the whole stack; a stack that would need some particles
+ * one way and some the other is kept.
+ *
  * This complete copyright notice must be included in any revised version of the
  * source code. Additional authorship citations may be added, but existing
  * author citations must be preserved.
@@ -213,7 +221,8 @@ std::string describe(const vparticles::Recipe& r)
 /// One stack to consider, gathered serially before the parallel work.
 struct StackTask {
 	std::string stack, mic;
-	std::vector<std::pair<long, long> > centres;   // in stack order
+	std::vector<std::pair<long, long> > centres;   // in stack order, rounded coordinates
+	std::vector<std::pair<long, long> > truncated; // the same, truncated (upstream relion_preprocess)
 	std::vector<double> psi;                        // helical: per segment, in stack order
 	double helical_radius = -1.;
 	std::string skip;                               // non-empty: why it is left alone
@@ -225,6 +234,7 @@ struct StackResult {
 	long long bytes_before = 0, bytes_after = 0;
 	long n = 0;
 	long doubled = 0;
+	bool truncated = false;  ///< reproduced only at truncated centres (cut by upstream relion_preprocess)
 	double max_diff = 0;
 	bool replaced = false;
 };
@@ -443,7 +453,7 @@ private:
 			verifyAndConvert(tasks[i], recipe, results[i]);
 
 		// Report
-		long n_ident = 0, n_fix = 0, n_diff = 0, n_skip = 0, n_part = 0;
+		long n_ident = 0, n_fix = 0, n_diff = 0, n_skip = 0, n_part = 0, n_trunc = 0, n_trunc_part = 0;
 		std::map<std::string, long> skip_reasons;
 		std::ofstream log;
 		if (do_convert) log.open((job + "/virtual_conversion.log").c_str(), std::ios::app);
@@ -458,6 +468,8 @@ private:
 			case StackResult::SKIPPED:     n_skip++; skip_reasons[r.detail]++; break;
 			}
 			n_part += r.n;
+			if (r.truncated && (r.status == StackResult::IDENTICAL || r.status == StackResult::FLOAT16_FIX))
+				{ n_trunc++; n_trunc_part += r.n; }
 			const bool counts = (r.status == StackResult::IDENTICAL) ||
 			                    (r.status == StackResult::FLOAT16_FIX && accept_fix);
 			if (counts && (!do_convert || r.replaced))
@@ -478,6 +490,9 @@ private:
 		if (n_diff) std::cout << ", " << n_diff << " DIFFERENT (kept)";
 		if (n_skip) std::cout << ", " << n_skip << " skipped";
 		std::cout << std::endl;
+		if (n_trunc)
+			std::cout << "     " << n_trunc << " stacks (" << n_trunc_part << " particles) reproduced at truncated centres"
+			          << " (cut by an upstream relion_preprocess, which truncates fractional coordinates)" << std::endl;
 		for (std::map<std::string, long>::const_iterator it = skip_reasons.begin(); it != skip_reasons.end(); ++it)
 			std::cout << "     skipped " << it->second << ": " << it->first << std::endl;
 		std::cout << "   " << humanBytes(saved_before) << " of stacks -> " << humanBytes(saved_after)
@@ -488,7 +503,8 @@ private:
 	/// One particle as the extraction saw it.
 	struct Row {
 		long idx;
-		long x, y;          // centre the window was cut around (truncated, as relion_preprocess does)
+		long x, y;          // centre the window was cut around: the rounded coordinate (this relion_preprocess)
+		long tx, ty;        // ... and the truncated one (upstream relion_preprocess, e.g. RELION 3.1-5.0)
 		double psi;
 		bool has_psi;
 		std::string mic;
@@ -510,6 +526,8 @@ private:
 			name.decompose(r.idx, stack);
 			r.x = (long)std::floor(x + 0.5);
 			r.y = (long)std::floor(y + 0.5);
+			r.tx = (long)x;
+			r.ty = (long)y;
 			r.psi = psi;
 			r.mic = mic;
 			by_stack[stack].push_back(r);
@@ -528,6 +546,7 @@ private:
 			if (!rows[i].has_psi) { t.skip = "helical segments without rlnAnglePsiPrior"; return; }
 			if (rows[i].idx != (long)i + 1) { t.skip = "stack numbering is not 1..n"; return; }
 			t.centres.push_back(std::make_pair(rows[i].x, rows[i].y));
+			t.truncated.push_back(std::make_pair(rows[i].tx, rows[i].ty));
 			if (recipe.helical) t.psi.push_back(rows[i].psi);
 		}
 		if (recipe.helical)
@@ -567,44 +586,69 @@ private:
 			recipe.helical_radius = t.helical_radius;
 
 			const std::string tmp = tmpNameFor(t.stack);
-			#pragma omp critical(stacks_to_virtual_write)
-			vparticles::writeDescriptor(tmp, t.mic, recipe, t.centres, t.psi);
-
-			std::vector<MultidimArray<RFLOAT> > virt;
-			vparticles::computeParticles(tmp, virt);
-			vparticles::forget(tmp);
-
 			const size_t slice = (size_t)XSIZE(real()) * YSIZE(real());
-			long differing = 0;
-			for (size_t k = 0; k < virt.size(); k++)
+
+			// Write a descriptor with these centres, compute its particles and
+			// compare them with the stack
+			struct Match { long differing = 0, doubled = 0; double max_diff = 0; };
+			auto verify = [&](const std::vector<std::pair<long, long> >& centres)
 			{
-				for (size_t i = 0; i < slice; i++)
-				{
-					const RFLOAT s = DIRECT_MULTIDIM_ELEM(real(), k * slice + i);
-					const RFLOAT v = DIRECT_MULTIDIM_ELEM(virt[k], i);
-					if (s == v) continue;
-					if (recipe.float16 && isDoubledPixel(s, v)) { r.doubled++; continue; }
-					differing++;
-					r.max_diff = std::max(r.max_diff, (double)std::fabs(s - v));
-				}
+				#pragma omp critical(stacks_to_virtual_write)
+				vparticles::writeDescriptor(tmp, t.mic, recipe, centres, t.psi);
+				std::vector<MultidimArray<RFLOAT> > virt;
+				vparticles::computeParticles(tmp, virt);
+				vparticles::forget(tmp);
+				if (virt.size() != t.centres.size())
+					REPORT_ERROR("computed " + integerToString(virt.size()) + " particles for a stack of " +
+					             integerToString(t.centres.size()));
+				Match m;
+				for (size_t k = 0; k < virt.size(); k++)
+					for (size_t i = 0; i < slice; i++)
+					{
+						const RFLOAT s = DIRECT_MULTIDIM_ELEM(real(), k * slice + i);
+						const RFLOAT v = DIRECT_MULTIDIM_ELEM(virt[k], i);
+						if (s == v) continue;
+						if (recipe.float16 && isDoubledPixel(s, v)) { m.doubled++; continue; }
+						m.differing++;
+						m.max_diff = std::max(m.max_diff, (double)std::fabs(s - v));
+					}
+				return m;
+			};
+
+			// Rounded centres (this relion_preprocess); failing that, truncated
+			// centres for the whole stack (upstream), if that moves any particle.
+			// The descriptor on disk holds the centres of the last attempt.
+			const Match at_rounded = verify(t.centres);
+			Match m = at_rounded;
+			bool tried_truncated = false;
+			if (m.differing > 0 && t.truncated != t.centres)
+			{
+				m = verify(t.truncated);
+				tried_truncated = true;
+				r.truncated = (m.differing == 0);
 			}
+			r.doubled = m.doubled;
+			r.max_diff = m.max_diff;
 
 			std::ostringstream d;
-			if (differing > 0)
+			if (m.differing > 0)
 			{
 				r.status = StackResult::DIFFERENT;
-				d << differing << " pixels differ (max |diff| " << r.max_diff << ")";
+				d << at_rounded.differing << " pixels differ (max |diff| " << at_rounded.max_diff << ")";
+				if (tried_truncated)
+					d << "; at truncated centres " << m.differing << " (max |diff| " << m.max_diff << ")";
 			}
-			else if (r.doubled > 0)
+			else if (m.doubled > 0)
 			{
 				r.status = StackResult::FLOAT16_FIX;
-				d << "identical except " << r.doubled << " pixels doubled by the pre-5.0 float16 writer";
+				d << "identical except " << m.doubled << " pixels doubled by the pre-5.0 float16 writer";
 			}
 			else
 			{
 				r.status = StackResult::IDENTICAL;
 				d << "identical";
 			}
+			if (r.truncated) d << " at truncated centres";
 			r.detail = d.str();
 			r.bytes_after = fileSize(tmp);
 
