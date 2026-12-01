@@ -29,7 +29,8 @@ fake one-pixel jump.
 * **Older files with fractional coordinates**: their offsets are taken to refer to the rounded centre
   (files extracted here since 2026-10-05) unless told otherwise:
   `--coord_centre trunc` (Extract) or `RELION_COORD_CENTRE=trunc` (all programs) for files extracted by
-  upstream RELION.
+  upstream RELION. A dry run of `relion_stacks_to_virtual` tells which Extract jobs those are: it
+  lists every job with stacks reproduced only at truncated centres.
   * Re-extraction moves the coordinate to the whole pixel and corrects the offsets.
   * Polish replaces each fractional coordinate by the whole pixel its offsets refer to before it cuts
     boxes, and prints how many particles that concerned. Virtual polished particles go through the same

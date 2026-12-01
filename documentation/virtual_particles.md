@@ -386,7 +386,10 @@ often over a terabyte per project. `relion_stacks_to_virtual` reclaims that:
   particle at its truncated centre. One run of `relion_preprocess` cuts a whole
   stack one way, so one of the two must reproduce every particle; a stack that
   would need a mixture is kept. The job's report counts the stacks reproduced
-  at truncated centres.
+  at truncated centres, and a closing note lists the jobs that had any: their
+  offsets are measured from truncated centres, so re-extraction, Polish and
+  `relion_reconstruct --fused_extract` need `RELION_COORD_CENTRE=trunc` for
+  their particles (see `coordinate_centres.md`).
 - **Old float16 stacks.** Stacks written by RELION 5.0 betas carry the float16
   rounding bug fixed upstream in `1b8adc2e` (a value that should round to a power
   of two was stored as twice that). Such stacks are reported as "identical but

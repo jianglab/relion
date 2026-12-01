@@ -562,6 +562,9 @@ def test_converting_a_project_keeps_every_particle(relion_bin, project):
     assert "dust removal" in out
     assert {p: p.read_bytes() for p in dusty} == dusty
 
+    # Extracted here (whole-pixel coordinates): no truncated-centre note
+    assert "RELION_COORD_CENTRE" not in out, out
+
     # Converting again finds nothing left to do
     assert "already virtual" in convert(relion_bin, project, "--convert")
 
@@ -628,6 +631,9 @@ def test_converter_reproduces_upstream_truncated_centres(relion_bin, project):
     out = convert(relion_bin, project, "--convert")
     assert "1 stacks (6 particles) reproduced at truncated centres" in out, out
     assert "1 DIFFERENT" in out and "at truncated centres" in out, out
+    # ... and the closing note names the job and what downstream programs need
+    note = out[out.index("NOTE: upstream RELION"):]
+    assert "Extract/job014" in note and "RELION_COORD_CENTRE=trunc" in note, out
     assert is_descriptor(stacks[0])
     assert stacks[1].read_bytes() == mixed
     assert np.array_equal(before, materialise(relion_bin, project, star, "after_trunc"))
