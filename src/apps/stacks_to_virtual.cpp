@@ -338,12 +338,27 @@ public:
 		}
 		if (!do_convert && total_saved > 0)
 			std::cout << " Run again with --convert to replace the verified stacks." << std::endl;
+		if (!truncated_jobs.empty())
+		{
+			// The stacks are reproduced either way; what this tells the user is
+			// how programs that cut new boxes must read these jobs' offsets
+			std::cout << std::endl << " NOTE: upstream RELION cut the particles of these job(s) around truncated coordinates:"
+			          << std::endl;
+			for (size_t i = 0; i < truncated_jobs.size(); i++)
+				std::cout << "   " << truncated_jobs[i] << std::endl;
+			std::cout << "   Their offsets (rlnOriginX/YAngst, also after refinement) are measured from those centres. Before\n"
+			          << "   re-extracting, polishing (relion_motion_refine) or running relion_reconstruct --fused_extract\n"
+			          << "   on their particles, set RELION_COORD_CENTRE=trunc (or pass --coord_centre trunc to\n"
+			          << "   relion_preprocess); otherwise particles whose coordinates have a fraction of .5 or more\n"
+			          << "   come out one pixel off. See documentation/coordinate_centres.md." << std::endl;
+		}
 		if (!private_tmp.empty())
 			if (system(("rm -rf '" + private_tmp + "'").c_str()) != 0) { /* best effort */ }
 	}
 
 private:
 	std::vector<std::string> skipped_jobs;
+	std::vector<std::string> truncated_jobs;   // jobs with stacks reproduced only at truncated centres
 	std::string private_tmp;   // dry run: descriptors are written here, never in the project
 
 	/* Where a stack's candidate descriptor goes. Converting needs it beside the
@@ -491,8 +506,11 @@ private:
 		if (n_skip) std::cout << ", " << n_skip << " skipped";
 		std::cout << std::endl;
 		if (n_trunc)
+		{
 			std::cout << "     " << n_trunc << " stacks (" << n_trunc_part << " particles) reproduced at truncated centres"
 			          << " (cut by an upstream relion_preprocess, which truncates fractional coordinates)" << std::endl;
+			truncated_jobs.push_back(job);
+		}
 		for (std::map<std::string, long>::const_iterator it = skip_reasons.begin(); it != skip_reasons.end(); ++it)
 			std::cout << "     skipped " << it->second << ": " << it->first << std::endl;
 		std::cout << "   " << humanBytes(saved_before) << " of stacks -> " << humanBytes(saved_after)
