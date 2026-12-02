@@ -23,6 +23,12 @@
  * two must reproduce the whole stack; a stack that would need some particles
  * one way and some the other is kept.
  *
+ * A stack that cannot be read (an I/O error, a damaged header) cannot be
+ * verified. It is reported and kept, and the rest of the job goes on; with
+ * --rebuild_unreadable it is replaced instead by a descriptor made with the
+ * job's recipe, centres cut the way the job's verified stacks were cut, and
+ * the job's pixel size: the particles the damaged file can no longer give.
+ *
  * This complete copyright notice must be included in any revised version of the
  * source code. Additional authorship citations may be added, but existing
  * author citations must be preserved.
@@ -226,18 +232,40 @@ struct StackTask {
 	std::vector<double> psi;                        // helical: per segment, in stack order
 	double helical_radius = -1.;
 	std::string skip;                               // non-empty: why it is left alone
+	bool unreadable = false;                        // the stack file itself cannot be read
 };
 
 struct StackResult {
-	enum Status { IDENTICAL, FLOAT16_FIX, DIFFERENT, SKIPPED } status;
+	enum Status { IDENTICAL, FLOAT16_FIX, DIFFERENT, SKIPPED,
+	              UNREADABLE,   ///< the stack cannot be read, so cannot be verified; kept
+	              REBUILT       ///< unreadable, and replaced (dry run: replaceable) by an unverified descriptor
+	} status;
 	std::string detail;
 	long long bytes_before = 0, bytes_after = 0;
 	long n = 0;
 	long doubled = 0;
 	bool truncated = false;  ///< reproduced only at truncated centres (cut by upstream relion_preprocess)
 	double max_diff = 0;
+	double angpix = 0;       ///< pixel size in the stack's header (when it could be read)
 	bool replaced = false;
 };
+
+/// First informative line of an error message (REPORT_ERROR texts may start with a bare "ERROR:")
+std::string firstLine(const std::string& msg)
+{
+	std::istringstream is(msg);
+	std::string line;
+	while (std::getline(is, line))
+	{
+		const size_t b = line.find_first_not_of(" \t\r");
+		if (b == std::string::npos) continue;
+		line = line.substr(b);
+		const size_t e = line.find_last_not_of(" \t\r");
+		line = line.substr(0, e + 1);
+		if (line != "ERROR:" && line != "ERROR") return line;
+	}
+	return "";
+}
 
 /* A pixel the pre-5.0 float16 writer corrupted: the correctly rounded value is
  * a power of two and the stack holds exactly twice it (the rounding carry was
@@ -259,6 +287,7 @@ public:
 		jobs_arg = parser.getOption("--job", "Extract job(s) to convert, comma-separated (default: every Extract job in the project)", "");
 		do_convert = parser.checkOption("--convert", "Replace verified stacks (otherwise only verify and report; nothing is written)");
 		accept_fix = parser.checkOption("--accept_float16_fix", "Also convert float16 stacks whose only differences are pixels corrupted by the pre-5.0 float16 writer");
+		rebuild_unreadable = parser.checkOption("--rebuild_unreadable", "Also replace stacks that cannot be read (I/O errors, damaged files) by descriptors computed from their micrographs. These cannot be verified against the stack; without this option they are reported and kept");
 		nr_threads = textToInteger(parser.getOption("--j", "Number of threads", "1"));
 		max_stacks = textToInteger(parser.getOption("--max_stacks", "Consider at most this many stacks per job (for a trial run; -1: all)", "-1"));
 		verb = textToInteger(parser.getOption("--verb", "Verbosity", "1"));
@@ -318,7 +347,18 @@ public:
 			std::string job = jobs[j];
 			while (job.size() > 1 && job[job.size() - 1] == '/') job.erase(job.size() - 1);
 			long long before = 0, after = 0;
-			std::string skipped = processJob(job, before, after);
+			std::string skipped;
+			try
+			{
+				skipped = processJob(job, before, after);
+			}
+			catch (RelionError& e)
+			{
+				// One damaged job (an unreadable STAR file, ...) must not stop the others
+				skipped = "error: " + firstLine(e.msg);
+				before = after = 0;
+				std::cout << "   skipped: " << skipped << std::endl;
+			}
 			if (!skipped.empty()) skipped_jobs.push_back(job + ": " + skipped);
 			total_before += before;
 			total_after += after;
@@ -336,6 +376,21 @@ public:
 			for (size_t i = 0; i < skipped_jobs.size(); i++)
 				std::cout << "   " << skipped_jobs[i] << std::endl;
 		}
+		if (!unreadable_jobs.empty())
+		{
+			long n = 0;
+			for (size_t i = 0; i < unreadable_jobs.size(); i++) n += unreadable_jobs[i].second;
+			std::cout << " WARNING: " << n << " stack(s) could not be read" << (rebuild_unreadable ? " or rebuilt" : "")
+			          << ", so could not be verified, and were kept (listed under each job above):" << std::endl;
+			for (size_t i = 0; i < unreadable_jobs.size(); i++)
+				std::cout << "   " << unreadable_jobs[i].first << ": " << unreadable_jobs[i].second << std::endl;
+			if (!rebuild_unreadable)
+				std::cout << "   Run again with --rebuild_unreadable to replace them by descriptors computed from their\n"
+				          << "   micrographs (unverified: the damaged files cannot be compared), or leave them as they are." << std::endl;
+		}
+		if (n_rebuilt_total > 0)
+			std::cout << " NOTE: " << n_rebuilt_total << " unreadable stack(s) " << (do_convert ? "were" : "would be")
+			          << " replaced by descriptors that could not be verified against them (--rebuild_unreadable)." << std::endl;
 		if (!do_convert && total_saved > 0)
 			std::cout << " Run again with --convert to replace the verified stacks." << std::endl;
 		if (!truncated_jobs.empty())
@@ -359,6 +414,8 @@ public:
 private:
 	std::vector<std::string> skipped_jobs;
 	std::vector<std::string> truncated_jobs;   // jobs with stacks reproduced only at truncated centres
+	std::vector<std::pair<std::string, long> > unreadable_jobs;   // jobs with stacks left unreadable, and how many
+	long n_rebuilt_total = 0;
 	std::string private_tmp;   // dry run: descriptors are written here, never in the project
 
 	/* Where a stack's candidate descriptor goes. Converting needs it beside the
@@ -374,7 +431,7 @@ private:
 
 	IOParser parser;
 	std::string fn_project, jobs_arg;
-	bool do_convert, accept_fix;
+	bool do_convert, accept_fix, rebuild_unreadable;
 	int nr_threads, max_stacks, verb;
 
 	// Per job, for helical recipes
@@ -467,8 +524,13 @@ private:
 		for (long i = 0; i < (long)tasks.size(); i++)
 			verifyAndConvert(tasks[i], recipe, results[i]);
 
+		// Stacks that could not be read: only now, with the verified ones to
+		// tell how the job cut its particles
+		if (rebuild_unreadable) rebuildUnreadable(info, recipe, tasks, results);
+
 		// Report
 		long n_ident = 0, n_fix = 0, n_diff = 0, n_skip = 0, n_part = 0, n_trunc = 0, n_trunc_part = 0;
+		long n_unread = 0, n_rebuilt = 0;
 		std::map<std::string, long> skip_reasons;
 		std::ofstream log;
 		if (do_convert) log.open((job + "/virtual_conversion.log").c_str(), std::ios::app);
@@ -481,18 +543,22 @@ private:
 			case StackResult::FLOAT16_FIX: n_fix++;   break;
 			case StackResult::DIFFERENT:   n_diff++;  break;
 			case StackResult::SKIPPED:     n_skip++; skip_reasons[r.detail]++; break;
+			case StackResult::UNREADABLE:  n_unread++; break;
+			case StackResult::REBUILT:     n_rebuilt++; break;
 			}
 			n_part += r.n;
 			if (r.truncated && (r.status == StackResult::IDENTICAL || r.status == StackResult::FLOAT16_FIX))
 				{ n_trunc++; n_trunc_part += r.n; }
 			const bool counts = (r.status == StackResult::IDENTICAL) ||
-			                    (r.status == StackResult::FLOAT16_FIX && accept_fix);
+			                    (r.status == StackResult::FLOAT16_FIX && accept_fix) ||
+			                    (r.status == StackResult::REBUILT);
 			if (counts && (!do_convert || r.replaced))
 			{
 				saved_before += r.bytes_before;
 				saved_after += r.bytes_after;
 			}
-			if (verb > 1 || r.status == StackResult::DIFFERENT)
+			if (verb > 1 || r.status == StackResult::DIFFERENT ||
+			    r.status == StackResult::UNREADABLE || r.status == StackResult::REBUILT)
 				std::cout << "     " << tasks[i].stack << ": " << r.detail << std::endl;
 			if (log.is_open())
 				log << tasks[i].stack << "\t" << (r.replaced ? "replaced" : "kept") << "\t" << r.detail << "\n";
@@ -503,8 +569,12 @@ private:
 		if (n_fix) std::cout << ", " << n_fix << " identical but for pre-5.0 float16 pixels"
 		                     << (accept_fix ? "" : " (use --accept_float16_fix to convert these)");
 		if (n_diff) std::cout << ", " << n_diff << " DIFFERENT (kept)";
+		if (n_unread) std::cout << ", " << n_unread << " UNREADABLE (kept)";
+		if (n_rebuilt) std::cout << ", " << n_rebuilt << " unreadable, rebuilt unverified";
 		if (n_skip) std::cout << ", " << n_skip << " skipped";
 		std::cout << std::endl;
+		if (n_unread) unreadable_jobs.push_back(std::make_pair(job, n_unread));
+		n_rebuilt_total += n_rebuilt;
 		if (n_trunc)
 		{
 			std::cout << "     " << n_trunc << " stacks (" << n_trunc_part << " particles) reproduced at truncated centres"
@@ -578,29 +648,168 @@ private:
 		}
 
 		if (!exists(t.stack)) { t.skip = "stack file missing"; return; }
-		if (vparticles::isVirtualStackFile(t.stack)) { t.skip = "already virtual"; return; }
-		if (!exists(t.mic)) { t.skip = "micrograph missing"; return; }
-
 		Image<RFLOAT> head;
-		head.read(t.stack, false);
+		try
+		{
+			if (vparticles::isVirtualStackFile(t.stack)) { t.skip = "already virtual"; return; }
+			head.read(t.stack, false);
+		}
+		catch (RelionError& e)
+		{
+			t.unreadable = true;
+			t.skip = "cannot read the stack: " + firstLine(e.msg);
+			return;
+		}
+		if (!exists(t.mic)) { t.skip = "micrograph missing"; return; }
 		if (NSIZE(head()) != (long)t.centres.size()) { t.skip = "stack holds a different number of particles than listed"; return; }
 		if (XSIZE(head()) != recipe.outputSize() || YSIZE(head()) != recipe.outputSizeY())
 			{ t.skip = "stack box size does not match the recorded recipe"; return; }
 	}
 
+	/* Replace the stacks that could not be read by descriptors (or, dry run,
+	 * check that they could be). Nothing can be compared with them, so what is
+	 * not per particle comes from the job: centres cut the way its verified
+	 * stacks were cut, its pixel size. */
+	void rebuildUnreadable(const JobInfo& info, const vparticles::Recipe& recipe_in,
+	                       const std::vector<StackTask>& tasks, std::vector<StackResult>& results)
+	{
+		std::vector<long> todo;
+		for (size_t i = 0; i < results.size(); i++)
+			if (results[i].status == StackResult::UNREADABLE) todo.push_back(i);
+		if (todo.empty()) return;
+
+		// How the job cut its particles; only stacks with a centre that moves
+		// between the two say anything
+		long at_rounded = 0, at_truncated = 0;
+		std::vector<double> observed;   // pixel sizes in the verified stacks' headers
+		for (size_t i = 0; i < results.size(); i++)
+		{
+			const StackResult& r = results[i];
+			if (r.status != StackResult::IDENTICAL && r.status != StackResult::FLOAT16_FIX) continue;
+			if (r.truncated) at_truncated++;
+			else if (tasks[i].truncated != tasks[i].centres) at_rounded++;
+			if (std::find(observed.begin(), observed.end(), r.angpix) == observed.end())
+				observed.push_back(r.angpix);
+		}
+
+		// The pixel size: the one every verified stack has; else what
+		// relion_preprocess computes from the micrograph's (in an MRC header,
+		// single precision)
+		if (!recipe_in.helical && !info.mics_star.empty())
+		{
+			std::string ignored;
+			try { readMicrographPixelSizes(info.mics_star, ignored); }
+			catch (RelionError&) { mic_angpix.clear(); }
+		}
+		auto pixelSize = [&](const StackTask& t, std::string& why) -> double
+		{
+			if (observed.size() == 1) return observed[0];
+			std::map<std::string, double>::const_iterator a = mic_angpix.find(t.mic);
+			if (a == mic_angpix.end())
+			{
+				why = observed.empty() ? "no pixel size: no stack of the job was verified, and the micrograph is not in its input STAR file"
+				                       : "the job's stacks have several pixel sizes, and the micrograph is not in its input STAR file";
+				return -1.;
+			}
+			RFLOAT p = a->second;
+			if (recipe_in.scale > 0) p *= (RFLOAT)recipe_in.extract_size / (RFLOAT)recipe_in.scale;
+			for (size_t k = 0; k < observed.size(); k++)
+				if (std::fabs(observed[k] - p) <= 1e-4 * p) return observed[k];
+			return (double)(float)p;
+		};
+
+		#pragma omp parallel for schedule(dynamic) num_threads(nr_threads)
+		for (long k = 0; k < (long)todo.size(); k++)
+		{
+			const StackTask& t = tasks[todo[k]];
+			StackResult& r = results[todo[k]];
+			std::string why;
+			const std::vector<std::pair<long, long> >* centres = &t.centres;
+			if (t.truncated != t.centres)
+			{
+				if (at_truncated > 0 && at_rounded == 0) centres = &t.truncated;
+				else if (at_truncated == 0 && at_rounded == 0)
+					why = "cannot tell whether it was cut at rounded or truncated centres: no verified stack of the job says";
+				else if (at_truncated > 0)
+					why = "cannot tell whether it was cut at rounded or truncated centres: the job's verified stacks were cut both ways";
+			}
+			vparticles::Recipe recipe = recipe_in;
+			recipe.helical_radius = t.helical_radius;
+			if (why.empty()) recipe.angpix = pixelSize(t, why);
+			if (why.empty() && !exists(t.mic)) why = "micrograph missing";
+			if (why.empty() && recipe_in.helical && t.helical_radius <= 0.) why = "micrograph not in the job's input STAR file";
+			if (!why.empty()) { r.detail += "; not rebuilt: " + why; continue; }
+
+			const std::string tmp = tmpNameFor(t.stack);
+			try
+			{
+				#pragma omp critical(stacks_to_virtual_write)
+				vparticles::writeDescriptor(tmp, t.mic, recipe, *centres, t.psi);
+				// The micrograph must give every particle, at the recipe's size
+				std::vector<MultidimArray<RFLOAT> > virt;
+				vparticles::computeParticles(tmp, virt);
+				vparticles::forget(tmp);
+				if (virt.size() != t.centres.size())
+					REPORT_ERROR("computed " + integerToString(virt.size()) + " particles for " +
+					             integerToString(t.centres.size()) + " listed");
+				for (size_t p = 0; p < virt.size(); p++)
+					if (XSIZE(virt[p]) != recipe.outputSize() || YSIZE(virt[p]) != recipe.outputSizeY())
+						REPORT_ERROR("computed particles of the wrong size");
+			}
+			catch (RelionError& e)
+			{
+				unlink(tmp.c_str());
+				r.detail += "; not rebuilt: " + firstLine(e.msg);
+				continue;
+			}
+			r.status = StackResult::REBUILT;
+			r.truncated = (centres == &t.truncated);
+			r.bytes_before = std::max(0LL, fileSize(t.stack));
+			r.bytes_after = fileSize(tmp);
+			r.detail += std::string("; rebuilt from the micrograph, unverified") + (r.truncated ? ", at truncated centres" : "");
+			if (do_convert)
+			{
+				// The damaged file goes: rename() only touches its directory entry
+				if (rename(tmp.c_str(), t.stack.c_str()) == 0) r.replaced = true;
+				else { unlink(tmp.c_str()); r.status = StackResult::UNREADABLE; r.detail += "; could not replace the stack"; }
+			}
+			else
+				unlink(tmp.c_str());
+		}
+	}
+
 	void verifyAndConvert(const StackTask& t, const vparticles::Recipe& recipe_in, StackResult& r)
 	{
 		r.n = t.centres.size();
-		if (!t.skip.empty()) { r.status = StackResult::SKIPPED; r.detail = t.skip; return; }
+		if (!t.skip.empty())
+		{
+			r.status = t.unreadable ? StackResult::UNREADABLE : StackResult::SKIPPED;
+			r.detail = t.skip;
+			return;
+		}
 		r.bytes_before = fileSize(t.stack);
 
 		try
 		{
 			Image<RFLOAT> real;
-			real.read(t.stack);   // whole stack: one sequential read
+			try
+			{
+				// Whole stack: one sequential read. A failed or short data read
+				// (an I/O error, a truncated file) is a negative return, not an error
+				if (real.read(t.stack) < 0)
+					REPORT_ERROR("error in reading the data of " + t.stack + " (I/O error or truncated file)");
+			}
+			catch (RelionError& e)
+			{
+				// A header that reads but data that does not
+				r.status = StackResult::UNREADABLE;
+				r.detail = "cannot read the stack: " + firstLine(e.msg);
+				return;
+			}
 
 			vparticles::Recipe recipe = recipe_in;
 			recipe.angpix = real.samplingRateX();
+			r.angpix = recipe.angpix;
 			recipe.helical_radius = t.helical_radius;
 
 			const std::string tmp = tmpNameFor(t.stack);

@@ -395,6 +395,20 @@ often over a terabyte per project. `relion_stacks_to_virtual` reclaims that:
   of two was stored as twice that). Such stacks are reported as "identical but
   for pre-5.0 float16 pixels" and converted only with `--accept_float16_fix`;
   the particles then come back with those pixels corrected.
+- **Unreadable stacks.** A stack that cannot be read (an I/O error, a damaged
+  header or truncated data) cannot be verified. It is reported as UNREADABLE,
+  listed by name under its job and counted in a closing warning, and kept; the
+  rest of the job and the other jobs go on. A job whose STAR files cannot be
+  read is skipped the same way. With `--rebuild_unreadable` (GUI: "Rebuild
+  unreadable stacks") such a stack is replaced instead by a descriptor computed
+  from its micrograph: the job's recipe, its particle list, centres cut the way
+  the job's verified stacks were cut (rounded or truncated), and the pixel size
+  those stacks share (else the micrograph's from the job's `--i` STAR file,
+  rescaled as `relion_preprocess` did). The micrograph must give every listed
+  particle; nothing else can be checked, so the job's report counts these as
+  "rebuilt unverified" and `virtual_conversion.log` marks them so. A stack is
+  not rebuilt if the job's verified stacks do not settle how it was cut or what
+  its pixel size is.
 - **Left alone:** dust-removed, phase-flipped, CTF-premultiplied and 3D
   extractions; jobs without a `note.txt`; stacks whose micrograph is gone.
 - **Verification does not fill the cache**: it computes particles directly.
