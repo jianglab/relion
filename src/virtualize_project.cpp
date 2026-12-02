@@ -47,6 +47,7 @@ std::vector<std::string> commands(const Options& opt, const std::string& project
 	{
 		std::string c = "relion_stacks_to_virtual --project " + quote(project) + " --j " + threads.str();
 		if (opt.accept_float16_fix) c += " --accept_float16_fix";
+		if (opt.rebuild_unreadable) c += " --rebuild_unreadable";
 		if (opt.convert) c += " --convert";
 		out.push_back(c);
 	}

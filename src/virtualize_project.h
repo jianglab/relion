@@ -30,9 +30,11 @@ struct Options {
 	bool particles;
 	bool movie_averages;
 	bool accept_float16_fix;   ///< stacks with the pre-5.0 float16 writer's doubled pixels
+	bool rebuild_unreadable;   ///< replace stacks that cannot be read by unverified descriptors
 	bool convert;              ///< false: dry run, nothing is written
 	int  threads;
-	Options() : particles(true), movie_averages(true), accept_float16_fix(false), convert(false), threads(8) {}
+	Options() : particles(true), movie_averages(true), accept_float16_fix(false), rebuild_unreadable(false),
+	            convert(false), threads(8) {}
 };
 
 /// The commands, in the order they must run, each a single shell word list

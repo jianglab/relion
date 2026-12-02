@@ -342,14 +342,18 @@ TEST_CASE("Virtualize: particles are converted before movie averages", "[cleanup
 		CHECK(c[i].find("--convert") == std::string::npos);   // dry run by default
 	}
 	CHECK(c[0].find("--accept_float16_fix") == std::string::npos);
+	CHECK(c[0].find("--rebuild_unreadable") == std::string::npos);   // unreadable stacks are kept by default
 
 	o.convert = true;
 	o.accept_float16_fix = true;
+	o.rebuild_unreadable = true;
 	c = relion_virtualize::commands(o, ".");
 	CHECK(c[0].find(" --convert") != std::string::npos);
 	CHECK(c[1].find(" --convert") != std::string::npos);
 	CHECK(c[0].find(" --accept_float16_fix") != std::string::npos);
+	CHECK(c[0].find(" --rebuild_unreadable") != std::string::npos);
 	CHECK(c[1].find("float16") == std::string::npos);   // not an option of the micrograph converter
+	CHECK(c[1].find("unreadable") == std::string::npos);
 
 	o.particles = false;
 	c = relion_virtualize::commands(o, ".");

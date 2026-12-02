@@ -45,7 +45,7 @@ const char INTRO[] =
 
 struct VirtualizeWindow {
 	Fl_Window        *win;
-	Fl_Check_Button  *particles, *movies, *float16_fix;
+	Fl_Check_Button  *particles, *movies, *float16_fix, *rebuild_unreadable;
 	Fl_Int_Input     *threads;
 	Fl_Output        *command;
 	Fl_Button        *dry_btn, *convert_btn, *close_btn;
@@ -69,7 +69,7 @@ struct VirtualizeWindow {
 		fl_measure(INTRO, tw, th, 0);
 		int y = 10 + th + 8;
 		const int log_h = 320;
-		win = new Fl_Window(W, y + 26 + 26 * 2 + 10 + 22 + 26 + 10 + 30 + 10 + log_h + M,
+		win = new Fl_Window(W, y + 26 + 26 * 3 + 10 + 22 + 26 + 10 + 30 + 10 + log_h + M,
 		                    "Virtualize movie averages and particles");
 
 		Fl_Box *intro = new Fl_Box(M, 10, inner, th, INTRO);
@@ -92,9 +92,16 @@ struct VirtualizeWindow {
 		y += 26;
 		movies = new Fl_Check_Button(M, y, 330, 24, "Movie averages (MotionCorr jobs)");
 		movies->value(1);
-		threads = new Fl_Int_Input(460, y, 60, 24, "Threads:");
+		rebuild_unreadable = new Fl_Check_Button(360, y, 345, 24, "Rebuild unreadable stacks (unverified)");
+		rebuild_unreadable->tooltip("Stacks that cannot be read (I/O errors, damaged files) cannot be compared with "
+		                            "their particles, so by default they are reported and kept. With this, they are "
+		                            "replaced by descriptors computed from their micrographs with the job's recipe, "
+		                            "centres and pixel size, unverified.");
+		y += 26;
+		threads = new Fl_Int_Input(M + 60, y, 60, 24, "Threads:");
 		threads->value("8");
-		for (Fl_Widget *w : {(Fl_Widget *)particles, (Fl_Widget *)movies, (Fl_Widget *)float16_fix, (Fl_Widget *)threads})
+		for (Fl_Widget *w : {(Fl_Widget *)particles, (Fl_Widget *)movies, (Fl_Widget *)float16_fix,
+		                     (Fl_Widget *)rebuild_unreadable, (Fl_Widget *)threads})
 		{
 			w->callback(cb_options, this);
 			w->when(FL_WHEN_CHANGED);
@@ -162,6 +169,7 @@ struct VirtualizeWindow {
 		o.particles = particles->value();
 		o.movie_averages = movies->value();
 		o.accept_float16_fix = float16_fix->value();
+		o.rebuild_unreadable = rebuild_unreadable->value();
 		o.convert = convert;
 		o.threads = atoi(threads->value());
 		return o;

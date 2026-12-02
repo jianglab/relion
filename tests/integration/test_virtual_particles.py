@@ -586,6 +586,57 @@ def test_converter_keeps_stacks_it_cannot_reproduce(relion_bin, project):
     assert is_descriptor(stacks[1])         # the good one was converted
 
 
+def test_unreadable_stacks_are_kept_and_the_run_goes_on(relion_bin, project):
+    """A stack that cannot be read (a damaged file system) must not stop the
+    conversion: it is reported, kept, and the other stacks and jobs go on."""
+    extract_job(relion_bin, project, "job015", ["--coord_list", "coords.star", "--extract_size", "56",
+                "--norm", "--bg_radius", "20"])
+    extract_job(relion_bin, project, "job016", ["--coord_list", "coords.star", "--extract_size", "56",
+                "--norm", "--bg_radius", "20"])
+    a = stack_files(project, "job015")
+    b = stack_files(project, "job016")
+    a[0].write_bytes(a[0].read_bytes()[:100])            # header cannot be read
+    b[1].write_bytes(b[1].read_bytes()[:1024 + 4000])    # header reads, data does not
+    damaged = {p: p.read_bytes() for p in (a[0], b[1])}
+
+    out = convert(relion_bin, project, "--convert")
+    assert out.count("1 UNREADABLE (kept)") == 2, out
+    assert "error in reading header" in out, out
+    assert "stack(s) could not be read" in out and "--rebuild_unreadable" in out, out
+    assert {p: p.read_bytes() for p in damaged} == damaged
+    assert is_descriptor(a[1]) and is_descriptor(b[0])
+    log = (project / "Extract/job015/virtual_conversion.log").read_text()
+    assert f"{a[0].relative_to(project).as_posix()}\tkept\tcannot read the stack" in log, log
+
+
+def test_rebuilding_unreadable_stacks(relion_bin, project):
+    """--rebuild_unreadable replaces a stack that cannot be read by the
+    descriptor its siblings show the job would have given it: here cut, as
+    upstream relion_preprocess did, at truncated centres."""
+    extract_job(relion_bin, project, "job017", ["--coord_list", "coords.star", "--extract_size", "56",
+                "--norm", "--bg_radius", "20", "--invert_contrast", "--float16"])
+    star = project / "Extract/job017/particles.star"
+    before = materialise(relion_bin, project, star, "before_rebuild")
+    stars = sorted((project / "Extract/job017").rglob("*_extract.star"))
+    stacks = stack_files(project, "job017")
+    for s in stars:
+        shift_recorded_coordinates(s, [0.6] * 100)
+    stacks[1].write_bytes(stacks[1].read_bytes()[:500])
+    damaged = stacks[1].read_bytes()
+
+    # A dry run says what it would do, and writes nothing
+    out = convert(relion_bin, project, "--rebuild_unreadable")
+    assert "1 unreadable, rebuilt unverified" in out, out
+    assert "would be replaced by descriptors that could not be verified" in out, out
+    assert stacks[1].read_bytes() == damaged and not is_descriptor(stacks[0])
+
+    out = convert(relion_bin, project, "--rebuild_unreadable", "--convert")
+    assert "rebuilt from the micrograph, unverified, at truncated centres" in out, out
+    assert is_descriptor(stacks[0]) and is_descriptor(stacks[1])
+    assert np.array_equal(before, materialise(relion_bin, project, star, "after_rebuild"))
+    assert "\treplaced\tcannot read the stack" in (project / "Extract/job017/virtual_conversion.log").read_text()
+
+
 def shift_recorded_coordinates(stack_star, fractions):
     """Rewrite the coordinates an *_extract.star records for its particles:
     fractions[k] is added to the pixel particle k was cut around (None: leave
