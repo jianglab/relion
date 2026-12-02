@@ -3002,6 +3002,10 @@ void MlOptimiser::initialiseGeneral(int rank)
                               << auto_mask_start_res << " by default (--dont_auto_mask to disable)" << std::endl;
             }
         }
+        // The default of --helical_track_smooth for 3D --helix with --filament_context is set while parsing, before
+        // the reference dimension is known: in 2D, track smoothing is the default only with --helical_context
+        if (mymodel.ref_dim == 2 && do_helical_track_smooth && !do_helical_context && !explicit_helical_track_smooth_opt)
+            do_helical_track_smooth = false;
     }
     // Automatic class diameters: keep experimental particle images masked at --helical_outer_diameter,
     // while class references adapt up to max(helical_tube_outer_diameter, particle_diameter)
@@ -14752,6 +14756,7 @@ void MlOptimiser::parseHelicalContextOptions(bool is_continue)
     helical_context_class_min_segs = textToInteger(parser.getOption("--helical_context_class_min_segs", "Files per helical type: ... and at least this many of its segments", "20"));
     {
         const bool opt_smooth = parser.checkOption("--helical_track_smooth", "Smooth picked filament centerlines and psi tangents along each filament (default with --helical_context or 3D --helix with --filament_context)");
+        explicit_helical_track_smooth_opt = opt_smooth;
         do_helical_track_smooth_off = parser.checkOption("--dont_helical_track_smooth", "Disable filament centerline and tangent smoothing");
         const std::string s_track_sigma = parser.getOption("--helical_track_sigma_A", "Transverse offset prior sigma (A) around smoothed filament centerline in 2D classification (from iteration 3; 3D track smoothing updates psi priors only)", is_continue ? "OLD" : "3.5");
         if (!is_continue || s_track_sigma != "OLD")

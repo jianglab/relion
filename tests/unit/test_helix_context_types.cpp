@@ -9,6 +9,7 @@
 
 #include "src/async_file_writer.h"
 #include "src/auto_mask.h"
+#include "src/extract_rect.h"
 #include "src/helix_context.h"
 #include "src/image.h"
 #include "src/jaz/single_particle/obs_model.h"
@@ -507,6 +508,121 @@ TEST_CASE("helical context: binned micrograph coordinates use original pixel siz
 		MD.getValue(EMDL_ORIENT_ORIGIN_Y_PRIOR_ANGSTROM, oyp, j);
 		CHECK(std::fabs(oxp) < 20.0);
 		CHECK(std::fabs(oyp) < 20.0);
+	}
+}
+
+// A curved filament at about 25 deg in the micrograph, as from an unturned extraction or from boxes turned to
+// horizontal (rlnParticleExtractionAngle = minus the picked prior; psi, its prior and the offsets in the box)
+static MetaDataTable makeCurvedTrack(bool turned, int L, double apix, std::vector<long int> &rows, std::vector<double> &box_angle)
+{
+	const double step_A = 14.25, th = 25.0 * PI / 180.0, ct = cos(th), st = sin(th);
+	MetaDataTable MD;
+	rows.assign(L, 0);
+	box_angle.assign(L, 0.);
+	for (int j = 0; j < L; j++)
+	{
+		const double s = j * step_A;
+		const double bend = 6.0 * sin(2.0 * PI * j / (double)L);
+		const double d_bend = 6.0 * (2.0 * PI / (L * step_A)) * cos(2.0 * PI * j / (double)L);
+		const double x = 500.0 + s * ct - bend * st, y = 500.0 + s * st + bend * ct;
+		const double prior_mic = -RAD2DEG(atan2(st + d_bend * ct, ct - d_bend * st)) + (j % 2 == 0 ? 3.5 : -3.5);
+		double ox = (j % 3 == 0) ? 2.0 : -1.0, oy = (j % 2 == 0) ? -1.5 : 1.0;   // in the micrograph
+		double psi = prior_mic + ((j % 4 == 0) ? 1.0 : -0.5);
+		double prior = prior_mic;
+		if (turned)
+		{
+			box_angle[j] = -prior_mic;
+			prior = extractrect::rotatedPsi(prior_mic, box_angle[j]);
+			psi = extractrect::rotatedPsi(psi, box_angle[j]);
+			extractrect::rotatedOffset(ox, oy, box_angle[j]);
+		}
+		MD.addObject();
+		rows[j] = j;
+		MD.setValue(EMDL_MICROGRAPH_NAME, std::string("mic_001.mrc"), j);
+		MD.setValue(EMDL_PARTICLE_HELICAL_TUBE_ID, 1, j);
+		MD.setValue(EMDL_PARTICLE_HELICAL_TRACK_LENGTH_ANGSTROM, (RFLOAT)s, j);
+		MD.setValue(EMDL_IMAGE_COORD_X, (RFLOAT)(x / apix), j);
+		MD.setValue(EMDL_IMAGE_COORD_Y, (RFLOAT)(y / apix), j);
+		MD.setValue(EMDL_ORIENT_ORIGIN_X_ANGSTROM, (RFLOAT)ox, j);
+		MD.setValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, (RFLOAT)oy, j);
+		MD.setValue(EMDL_ORIENT_PSI, (RFLOAT)psi, j);
+		MD.setValue(EMDL_ORIENT_PSI_PRIOR, (RFLOAT)prior, j);
+		if (turned)
+			MD.setValue(EMDL_PARTICLE_EXTRACTION_ANGLE, (RFLOAT)box_angle[j], j);
+	}
+	return MD;
+}
+
+TEST_CASE("helical context: track smoothing of turned boxes gives the priors of unturned ones", "[helix_context_types]")
+{
+	const int L = 40;
+	const double apix = 1.5;
+	std::vector<long int> rows, rows_t;
+	std::vector<double> no_angle, angle;
+	MetaDataTable MD = makeCurvedTrack(false, L, apix, rows, no_angle);
+	MetaDataTable MDt = makeCurvedTrack(true, L, apix, rows_t, angle);
+
+	SECTION("smoothFilamentTracks (Class2D/Class3D)")
+	{
+		HelicalContext hc, hct;
+		hc.verb = hct.verb = 0;
+		hc.initialise(MD, rows, 4, 180.0);
+		hct.initialise(MDt, rows_t, 4, 180.0);
+		hc.smoothFilamentTracks(MD, rows, apix, 25.0, 2);
+		hct.smoothFilamentTracks(MDt, rows_t, apix, 25.0, 2);
+
+		double max_dpsi = 0., max_doff = 0., max_box_prior = 0.;
+		for (int j = 0; j < L; j++)
+		{
+			RFLOAT p = 0., pt = 0., ox = 0., oy = 0., oxt = 0., oyt = 0.;
+			MD.getValue(EMDL_ORIENT_PSI_PRIOR, p, j);
+			MDt.getValue(EMDL_ORIENT_PSI_PRIOR, pt, j);
+			MD.getValue(EMDL_ORIENT_ORIGIN_X_PRIOR_ANGSTROM, ox, j);
+			MD.getValue(EMDL_ORIENT_ORIGIN_Y_PRIOR_ANGSTROM, oy, j);
+			MDt.getValue(EMDL_ORIENT_ORIGIN_X_PRIOR_ANGSTROM, oxt, j);
+			MDt.getValue(EMDL_ORIENT_ORIGIN_Y_PRIOR_ANGSTROM, oyt, j);
+			double x = oxt, y = oyt;
+			extractrect::rotatedOffset(x, y, -angle[j]);   // back to the micrograph
+			max_dpsi = std::max(max_dpsi, std::fabs(std::remainder((double)pt - angle[j] - (double)p, 360.0)));
+			max_doff = std::max(max_doff, std::hypot(x - ox, y - oy));
+			max_box_prior = std::max(max_box_prior, std::fabs((double)pt));
+		}
+		INFO("max psi prior difference " << max_dpsi << " deg, origin prior " << max_doff << " A, largest box prior " << max_box_prior << " deg");
+		CHECK(max_dpsi < 1e-3);
+		CHECK(max_doff < 1e-3);
+		// the box priors stay near 0 (the picked residuals of +-3.5 deg), not at the +-8 deg limit
+		CHECK(max_box_prior < 7.0);
+	}
+
+	SECTION("smoothAndRecenterCoordinates (relion_helix_filament_context)")
+	{
+		HelicalContext hc, hct;
+		hc.verb = hct.verb = 0;
+		hc.initialise(MD, rows, 4, 180.0);
+		hct.initialise(MDt, rows_t, 4, 180.0);
+		hc.smoothAndRecenterCoordinates(MD, rows, NULL, apix, 25.0, NULL, true, true, true);
+		hct.smoothAndRecenterCoordinates(MDt, rows_t, NULL, apix, 25.0, NULL, true, true, true);
+
+		double max_dpsi = 0., max_dpsi_prior = 0., max_dxy = 0.;
+		for (int j = 0; j < L; j++)
+		{
+			RFLOAT p = 0., pt = 0., s = 0., st = 0., x = 0., y = 0., xt = 0., yt = 0.;
+			MD.getValue(EMDL_ORIENT_PSI_PRIOR, p, j);
+			MDt.getValue(EMDL_ORIENT_PSI_PRIOR, pt, j);
+			MD.getValue(EMDL_ORIENT_PSI, s, j);
+			MDt.getValue(EMDL_ORIENT_PSI, st, j);
+			MD.getValue(EMDL_IMAGE_COORD_X, x, j);
+			MD.getValue(EMDL_IMAGE_COORD_Y, y, j);
+			MDt.getValue(EMDL_IMAGE_COORD_X, xt, j);
+			MDt.getValue(EMDL_IMAGE_COORD_Y, yt, j);
+			max_dpsi_prior = std::max(max_dpsi_prior, std::fabs(std::remainder((double)pt - angle[j] - (double)p, 360.0)));
+			max_dpsi = std::max(max_dpsi, std::fabs(std::remainder((double)st - angle[j] - (double)s, 360.0)));
+			max_dxy = std::max(max_dxy, std::hypot((double)(xt - x), (double)(yt - y)));
+		}
+		INFO("max psi prior difference " << max_dpsi_prior << " deg, psi " << max_dpsi << " deg, coordinates " << max_dxy << " px");
+		CHECK(max_dpsi_prior < 1e-3);
+		CHECK(max_dpsi < 1e-3);
+		CHECK(max_dxy < 1e-3);
 	}
 }
 
@@ -1849,6 +1965,39 @@ TEST_CASE("MlOptimiser: fresh helical 2D EM and 3D Class3D CLI auto-defaults and
 		CHECK_FALSE(opt.do_auto_mask);
 		CHECK_FALSE(opt.do_helical_context_hierarchical);
 		CHECK_FALSE(opt.do_helical_track_smooth);
+	}
+
+	// 2D with --filament_context but without --helical_context: no track smoothing by default (it is the 3D
+	// default for --helix with --filament_context, and in 2D it pulled the psi priors of turned boxes to +-8 deg)
+	for (const bool ask_smooth : {false, true})
+	{
+		std::vector<const char *> argv = {
+			"relion_refine",
+			"--i", fn_star.c_str(),
+			"--o", out2d.c_str(),
+			"--K", "4",
+			"--iter", "2",
+			"--helix",
+			"--helical_outer_diameter", "20",
+			"--particle_diameter", "28",
+			"--flatten_solvent",
+			"--psi_step", "15",
+			"--offset_range", "2",
+			"--offset_step", "1",
+			"--filament_context", "filament",
+			"--dont_helical_context",
+			"--j", "1",
+			"--verb", "0"
+		};
+		if (ask_smooth)
+			argv.push_back("--helical_track_smooth");
+		MlOptimiser opt;
+		opt.read((int)argv.size(), const_cast<char **>(argv.data()), 0);
+		opt.initialiseGeneral(0);
+		INFO("--helical_track_smooth given: " << ask_smooth);
+		CHECK_FALSE(opt.do_helical_context);
+		CHECK(opt.filctx_opt.mode == filctx::FILAMENT);
+		CHECK(opt.do_helical_track_smooth == ask_smooth);
 	}
 
 	const std::string out3d = tmpdir + "/run3d";

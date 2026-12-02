@@ -4,6 +4,7 @@
 #include "src/macros.h"
 #include "src/image.h"
 #include "src/fftw.h"
+#include "src/extract_rect.h"
 #include <sstream>
 #include <map>
 #include <cmath>
@@ -2602,6 +2603,18 @@ void resolveCoordApixMap(const MetaDataTable &MD, const MetaDataTable *MDopt, RF
 }
 } // namespace
 
+// Particles from a turned extraction (rlnParticleExtractionAngle) have psi, its prior and their origin offsets
+// in the frame of their box, which was turned by this angle (extract_rect.h); their coordinates are in the
+// micrograph. The track is smoothed in the micrograph: the psi prior there is prior - angle, an offset there
+// is rotatedOffset(offset, -angle), and back to the box with +angle. 0 for particles of an unturned box.
+static double boxAngle(const MetaDataTable &MD, long int r)
+{
+	RFLOAT angle = 0.;
+	if (MD.containsLabel(EMDL_PARTICLE_EXTRACTION_ANGLE))
+		MD.getValue(EMDL_PARTICLE_EXTRACTION_ANGLE, angle, r);
+	return (double)angle;
+}
+
 void HelicalContext::smoothFilamentTracks(MetaDataTable &MD, const std::vector<long int> &seg_rows,
                                           RFLOAT angpix, RFLOAT max_offset_A, int iter, const MetaDataTable *MDopt, bool update_origin_priors)
 {
@@ -2645,15 +2658,18 @@ void HelicalContext::smoothFilamentTracks(MetaDataTable &MD, const std::vector<l
 		if (L < 4)
 			continue;
 
-		std::vector<double> px_pick(L), py_pick(L), px_obs(L), py_obs(L);
+		std::vector<double> px_pick(L), py_pick(L), px_obs(L), py_obs(L), box_angle(L);
 		for (int j = 0; j < L; j++)
 		{
 			const long int r = seg_rows[m[j]];
-			RFLOAT cx = 0., cy = 0., ox = 0., oy = 0.;
+			RFLOAT cx = 0., cy = 0.;
+			double ox = 0., oy = 0.;
 			MD.getValue(EMDL_IMAGE_COORD_X, cx, r);
 			MD.getValue(EMDL_IMAGE_COORD_Y, cy, r);
-			if (has_ox) MD.getValue(EMDL_ORIENT_ORIGIN_X_ANGSTROM, ox, r);
-			if (has_oy) MD.getValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, oy, r);
+			if (has_ox) { RFLOAT v = 0.; MD.getValue(EMDL_ORIENT_ORIGIN_X_ANGSTROM, v, r); ox = v; }
+			if (has_oy) { RFLOAT v = 0.; MD.getValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, v, r); oy = v; }
+			box_angle[j] = boxAngle(MD, r);
+			extractrect::rotatedOffset(ox, oy, -box_angle[j]);   // into the micrograph
 			RFLOAT coord_apix = default_coord_apix;
 			if (!og_coord_apix.empty())
 			{
@@ -2707,8 +2723,10 @@ void HelicalContext::smoothFilamentTracks(MetaDataTable &MD, const std::vector<l
 			if (update_origin_priors)
 			{
 				const long int r = seg_rows[m[j]];
-				MD.setValue(EMDL_ORIENT_ORIGIN_X_PRIOR_ANGSTROM, (RFLOAT)(px_pick[j] - sx[j]), r);
-				MD.setValue(EMDL_ORIENT_ORIGIN_Y_PRIOR_ANGSTROM, (RFLOAT)(py_pick[j] - sy[j]), r);
+				double opx = px_pick[j] - sx[j], opy = py_pick[j] - sy[j];
+				extractrect::rotatedOffset(opx, opy, box_angle[j]);   // back into the box
+				MD.setValue(EMDL_ORIENT_ORIGIN_X_PRIOR_ANGSTROM, (RFLOAT)opx, r);
+				MD.setValue(EMDL_ORIENT_ORIGIN_Y_PRIOR_ANGSTROM, (RFLOAT)opy, r);
 			}
 		}
 		for (int j = 0; j < L; j++)
@@ -2717,14 +2735,16 @@ void HelicalContext::smoothFilamentTracks(MetaDataTable &MD, const std::vector<l
 			const double tdx = sx[j1] - sx[j0], tdy = sy[j1] - sy[j0];
 			if (tdx * tdx + tdy * tdy < 1e-6)
 				continue;
+			// the tangent in the micrograph against the prior in the micrograph; the change applies to the box's prior as well
 			double psi_tan = -RAD2DEG(std::atan2(tdy, tdx));
 			const double orig = orig_psi_prior[m[j]];
 			if (std::fabs(orig) > 361.0) continue;
-			double diff = std::remainder(psi_tan - orig, 360.0);
+			const double orig_mic = orig - box_angle[j];
+			double diff = std::remainder(psi_tan - orig_mic, 360.0);
 			if (std::fabs(diff) > 90.0)
 			{
 				psi_tan += 180.0;
-				diff = std::remainder(psi_tan - orig, 360.0);
+				diff = std::remainder(psi_tan - orig_mic, 360.0);
 			}
 			if (diff > 8.0) diff = 8.0;
 			if (diff < -8.0) diff = -8.0;
@@ -2769,18 +2789,21 @@ void HelicalContext::smoothAndRecenterCoordinates(MetaDataTable &MD, const std::
 		if (L <= 0) continue;
 
 		std::vector<double> px_pick(L), py_pick(L), px_obs(L), py_obs(L), c_apix(L, (double)default_coord_apix);
-		std::vector<double> psi_v(L, 0.), psip_v(L, 0.), pmax_v(L, 1.0), init_w(L, 1.0);
+		std::vector<double> psi_v(L, 0.), psip_v(L, 0.), pmax_v(L, 1.0), init_w(L, 1.0), box_angle(L, 0.);
 		std::vector<char> is_junk_seg(L, 0);
 		int n_good = 0;
 		for (int j = 0; j < L; j++)
 		{
 			const long int idx = m[j];
 			const long int r = seg_rows[idx];
-			RFLOAT cx = 0., cy = 0., ox = 0., oy = 0., p = 0., pp = 0., pm = 1.0;
+			RFLOAT cx = 0., cy = 0., p = 0., pp = 0., pm = 1.0;
+			double ox = 0., oy = 0.;
 			MD.getValue(EMDL_IMAGE_COORD_X, cx, r);
 			MD.getValue(EMDL_IMAGE_COORD_Y, cy, r);
-			if (has_ox) MD.getValue(EMDL_ORIENT_ORIGIN_X_ANGSTROM, ox, r);
-			if (has_oy) MD.getValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, oy, r);
+			if (has_ox) { RFLOAT v = 0.; MD.getValue(EMDL_ORIENT_ORIGIN_X_ANGSTROM, v, r); ox = v; }
+			if (has_oy) { RFLOAT v = 0.; MD.getValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, v, r); oy = v; }
+			box_angle[j] = boxAngle(MD, r);
+			extractrect::rotatedOffset(ox, oy, -box_angle[j]);   // into the micrograph
 			if (has_psi) MD.getValue(EMDL_ORIENT_PSI, p, r);
 			if (has_psip) MD.getValue(EMDL_ORIENT_PSI_PRIOR, pp, r);
 			else pp = p;
@@ -2902,12 +2925,14 @@ void HelicalContext::smoothAndRecenterCoordinates(MetaDataTable &MD, const std::
 					const double tdx = sx[j1] - sx[j0], tdy = sy[j1] - sy[j0];
 					if (tdx * tdx + tdy * tdy >= 1e-6)
 					{
+						// the tangent in the micrograph against the prior in the micrograph (boxAngle)
 						double psi_tan = -RAD2DEG(std::atan2(tdy, tdx));
-						double diff = std::remainder(psi_tan - base_psi, 360.0);
+						const double base_mic = base_psi - box_angle[j];
+						double diff = std::remainder(psi_tan - base_mic, 360.0);
 						if (std::fabs(diff) > 90.0)
 						{
 							psi_tan += 180.0;
-							diff = std::remainder(psi_tan - base_psi, 360.0);
+							diff = std::remainder(psi_tan - base_mic, 360.0);
 						}
 						if (diff > 12.0) diff = 12.0;
 						if (diff < -12.0) diff = -12.0;
