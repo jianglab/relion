@@ -109,7 +109,7 @@ context parameter block to the helical-context controls:
 - **Hierarchical typing?** (`--helical_context_hierarchical` / `--dont_helical_context_hierarchical`, default Yes unless `RELION_HELICAL_HIERARCHICAL=0`: refines types on the final iteration by recursive hierarchical tree splitting + twist-rate refinement)
 - **Start iter, min fold ARI** (`--helical_context_start` default `4`, `--helical_context_types_agree` default `0.75`)
 - **Context power, exclude (A)** (`--helical_context_temper` default `-1`, `--helical_context_exclude` default `-1`)
-- **Smooth tracks, helical polarity** (`--helical_track_smooth` / `--dont_helical_track_smooth`, default Yes unless `RELION_HELICAL_TRACK_SMOOTH=0`; `--helical_polarity` / `--dont_helical_polarity`, default Yes unless `RELION_HELICAL_POLARITY=0`, greyed out unless image alignment and bimodal psi searches are enabled)
+- **Smooth tracks, helical polarity** (`--helical_track_smooth` / `--dont_helical_track_smooth`, default Yes unless `RELION_HELICAL_TRACK_SMOOTH=0`; `--helical_polarity` / `--dont_helical_polarity`, default Yes unless `RELION_HELICAL_POLARITY=0`, greyed out unless image alignment and bimodal psi searches are enabled). In Class2D, track smoothing is on by default only together with `--helical_context`; with `--filament_context` alone (the 3D default) it needs `--helical_track_smooth`. The tracks are smoothed in the micrograph: for particles from turned boxes (`rlnParticleExtractionAngle`), psi priors and origin priors are taken to the micrograph and back to the box.
 
 Setting **Classify 2D helical segments?** to Yes selects the optimal combined
 default configuration: EM algorithm, **Helical types** (`--helical_context`),

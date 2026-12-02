@@ -771,6 +771,7 @@ public:
 	// Track explicit CLI / environment overrides so fresh helical CLI jobs can default cleanly
 	bool continued_from_star = false;
 	bool explicit_helical_context_opt = false;
+	bool explicit_helical_track_smooth_opt = false;   // --helical_track_smooth given
 	bool explicit_helical_auto_diameter_opt = false;
 	bool explicit_sort_classes_opt = false;
 	bool explicit_auto_mask_opt = false;
