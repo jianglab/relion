@@ -23,6 +23,13 @@
  * two must reproduce the whole stack; a stack that would need some particles
  * one way and some the other is kept.
  *
+ * Helical segments are normalised against a background oriented by psi, which
+ * relion_preprocess held at full precision and the STAR file keeps to 8
+ * significant digits. Where the lost digits matter (the tube axis passes
+ * through pixel centres) the tube had a whole-number slope, whose angle gives
+ * the full psi back; a stack not reproduced is tried again with it, and each
+ * segment keeps whichever psi reproduces it.
+ *
  * A stack that cannot be read (an I/O error, a damaged header) cannot be
  * verified. It is reported and kept, and the rest of the job goes on; with
  * --rebuild_unreadable it is replaced instead by a descriptor made with the
@@ -247,6 +254,7 @@ struct ParticleCheck {
 	double a = 1., b = 0., rms = 0.;
 	long mask_edge = -1;     ///< helical: pixels on the edge of the background mask (-1: not helical)
 	int off_edge = -1;       ///< the box reaches over the micrograph's edge (1), does not (0), unknown (-1)
+	bool psi_from_slope = false;   ///< compared with psi taken from the tube's whole-pixel slope
 };
 
 struct StackResult {
@@ -264,6 +272,7 @@ struct StackResult {
 	bool replaced = false;
 	std::vector<ParticleCheck> particles;   ///< DIFFERENT stacks: each particle, at the centres reported
 	bool particles_truncated = false;       ///< ... which are the truncated ones
+	long psi_from_slope = 0;                ///< helical segments whose psi was taken from their tube's whole-pixel slope
 };
 
 /// First informative line of an error message (REPORT_ERROR texts may start with a bare "ERROR:")
@@ -350,7 +359,7 @@ public:
 			// Before entering the project: the name is relative to where we were started
 			report.open(fn_report.c_str());
 			if (!report) REPORT_ERROR("Cannot write the particle report " + fn_report);
-			report << "job\tstack\tparticle\tcentres\tcoord_x\tcoord_y\ttube\tpsi\tmask_edge_pixels\toff_mic_edge"
+			report << "job\tstack\tparticle\tcentres\tcoord_x\tcoord_y\ttube\tpsi\tpsi_from_slope\tmask_edge_pixels\toff_mic_edge"
 			       << "\tdiffering_pixels\tmax_diff\tfit_a\tfit_b\tfit_rms\n";
 		}
 		if (chdir(fn_project.c_str()) != 0)
@@ -525,6 +534,46 @@ private:
 	// Per job, for helical recipes
 	std::map<std::string, double> mic_angpix;
 	double helical_diameter = -1.;
+	std::vector<double> slope_angles;   // sorted; see slopeAngle
+
+	/* relion_preprocess cut tubes into segments with psi = -RAD2DEG(atan2(dy, dx))
+	 * of the tube's endpoints (helix.cpp), held it at full precision while it
+	 * normalised them, and wrote it to the STAR file with 8 significant digits.
+	 * Whether the pixels on a segment's axis belong to the helical background
+	 * (see maskEdgePixels) can depend on the digits that were lost. Pixel
+	 * centres lie exactly on the axis only when it has a whole-number slope
+	 * p / q with |p| and |q| within half the box, and the angles of those slopes
+	 * lie far apart (at least ~0.007 degrees for a 128 pixel box), so a
+	 * recorded psi that belongs to one gives the full-precision value back. */
+	void makeSlopeAngles(const vparticles::Recipe& recipe)
+	{
+		slope_angles.clear();
+		const long lim = (std::max(recipe.outputSize(), recipe.outputSizeY()) + 1) / 2;
+		for (long p = -lim; p <= lim; p++)
+			for (long q = -lim; q <= lim; q++)
+			{
+				if ((p == 0 && q == 0) || gcd(std::labs(p), std::labs(q)) != 1) continue;
+				const RFLOAT psi_rad = atan2((RFLOAT)p, (RFLOAT)q);
+				const RFLOAT psi_deg = RAD2DEG(psi_rad);
+				slope_angles.push_back(-psi_deg);
+			}
+		std::sort(slope_angles.begin(), slope_angles.end());
+	}
+
+	static long gcd(long a, long b) { while (b) { const long t = a % b; a = b; b = t; } return a; }
+
+	/// The angle of a whole-number slope that psi was recorded from, or psi itself if there is none.
+	double slopeAngle(double psi) const
+	{
+		// 1e-4 degrees: more than the rounding of 8 significant digits, far less
+		// than the distance between two slope angles. A wrong match costs nothing:
+		// a particle keeps the snapped psi only if it reproduces the stack better
+		std::vector<double>::const_iterator it = std::lower_bound(slope_angles.begin(), slope_angles.end(), psi);
+		double best = psi, d = 1e-4;
+		if (it != slope_angles.end() && std::fabs(*it - psi) <= d) { best = *it; d = std::fabs(*it - psi); }
+		if (it != slope_angles.begin() && std::fabs(*(it - 1) - psi) <= d) best = *(it - 1);
+		return best;
+	}
 
 	/// Micrograph pixel sizes as relion_preprocess saw them (optics group of each micrograph).
 	bool readMicrographPixelSizes(const std::string& fn, std::string& why)
@@ -566,6 +615,8 @@ private:
 			return why;
 		}
 		helical_diameter = info.helical_diameter;
+		if (recipe.helical) makeSlopeAngles(recipe);
+		else slope_angles.clear();
 		std::cout << "   recipe (from " << info.source << "): " << describe(recipe) << std::endl;
 
 		// Each stack's particle list: from the per-micrograph *_extract.star
@@ -646,7 +697,7 @@ private:
 
 		// Report
 		long n_ident = 0, n_fix = 0, n_diff = 0, n_skip = 0, n_part = 0, n_trunc = 0, n_trunc_part = 0;
-		long n_unread = 0, n_rebuilt = 0;
+		long n_unread = 0, n_rebuilt = 0, n_slope = 0, n_slope_seg = 0;
 		std::map<std::string, long> skip_reasons;
 		struct {
 			long particles = 0, differing = 0, mask_diff = 0, mask_same = 0, edge_diff = 0, edge_same = 0;
@@ -669,6 +720,8 @@ private:
 			n_part += r.n;
 			if (r.truncated && (r.status == StackResult::IDENTICAL || r.status == StackResult::FLOAT16_FIX))
 				{ n_trunc++; n_trunc_part += r.n; }
+			if (r.psi_from_slope > 0 && (r.status == StackResult::IDENTICAL || r.status == StackResult::FLOAT16_FIX))
+				{ n_slope++; n_slope_seg += r.psi_from_slope; }
 			const bool counts = (r.status == StackResult::IDENTICAL) ||
 			                    (r.status == StackResult::FLOAT16_FIX && accept_fix) ||
 			                    (r.status == StackResult::REBUILT);
@@ -700,7 +753,7 @@ private:
 				       << std::setprecision(10) << tasks[i].coords[k].first << "\t" << tasks[i].coords[k].second << "\t"
 				       << tasks[i].tube[k] << "\t";
 				if (!tasks[i].psi.empty()) report << tasks[i].psi[k];
-				report << "\t" << p.mask_edge << "\t" << p.off_edge << "\t" << p.differing << "\t"
+				report << "\t" << (p.psi_from_slope ? 1 : 0) << "\t" << p.mask_edge << "\t" << p.off_edge << "\t" << p.differing << "\t"
 				       << std::setprecision(6) << p.max_diff << "\t";
 				if (differs) report << std::setprecision(9) << p.a << "\t" << p.b << "\t" << p.rms << "\n";
 				else report << "\t\t\n";
@@ -739,6 +792,10 @@ private:
 			          << " (cut by an upstream relion_preprocess, which truncates fractional coordinates)" << std::endl;
 			truncated_jobs.push_back(job);
 		}
+		if (n_slope)
+			std::cout << "     " << n_slope << " stacks reproduced with the psi of " << n_slope_seg << " segments taken from"
+			          << " their tubes' whole-pixel slopes (relion_preprocess normalised them with psi at full precision;"
+			          << " the STAR file rounds it)" << std::endl;
 		for (std::map<std::string, long>::const_iterator it = skip_reasons.begin(); it != skip_reasons.end(); ++it)
 			std::cout << "     skipped " << it->second << ": " << it->first << std::endl;
 		std::cout << "   " << humanBytes(saved_before) << " of stacks -> " << humanBytes(saved_after)
@@ -1036,10 +1093,10 @@ private:
 			// Write a descriptor with these centres, compute its particles and
 			// compare them with the stack
 			struct Match { long differing = 0, doubled = 0; double max_diff = 0; std::vector<ParticleCheck> particles; };
-			auto verify = [&](const std::vector<std::pair<long, long> >& centres)
+			auto verify = [&](const std::vector<std::pair<long, long> >& centres, const std::vector<double>& psi)
 			{
 				#pragma omp critical(stacks_to_virtual_write)
-				vparticles::writeDescriptor(tmp, t.mic, recipe, centres, t.psi);
+				vparticles::writeDescriptor(tmp, t.mic, recipe, centres, psi);
 				std::vector<MultidimArray<RFLOAT> > virt;
 				vparticles::computeParticles(tmp, virt);
 				vparticles::forget(tmp);
@@ -1097,16 +1154,59 @@ private:
 
 			// Rounded centres (this relion_preprocess); failing that, truncated
 			// centres for the whole stack (upstream), if that moves any particle.
-			// The descriptor on disk holds the centres of the last attempt.
-			const Match at_rounded = verify(t.centres);
-			Match m = at_rounded;
+			const Match at_rounded = verify(t.centres, t.psi);
+			Match m = at_rounded, at_truncated;
+			const std::vector<std::pair<long, long> >* centres = &t.centres;
 			bool tried_truncated = false;
 			if (m.differing > 0 && t.truncated != t.centres)
 			{
-				m = verify(t.truncated);
+				at_truncated = verify(t.truncated, t.psi);
 				tried_truncated = true;
-				r.truncated = (m.differing == 0);
+				// Go on from whichever centres come closer
+				if (at_truncated.differing <= at_rounded.differing)
+				{
+					m = at_truncated;
+					centres = &t.truncated;
+				}
 			}
+
+			// Helical segments: psi as relion_preprocess held it (see slopeAngle),
+			// for each particle that it reproduces better than the recorded psi
+			std::vector<double> psi = t.psi;
+			bool tried_slopes = false;
+			if (m.differing > 0 && !t.psi.empty() && recipe.normalise)
+			{
+				std::vector<double> snapped = t.psi;
+				bool any = false;
+				for (size_t k = 0; k < snapped.size(); k++)
+				{
+					snapped[k] = slopeAngle(t.psi[k]);
+					if (snapped[k] != t.psi[k]) any = true;
+				}
+				if (any)
+				{
+					tried_slopes = true;
+					const Match ms = verify(*centres, snapped);
+					long n = 0;
+					for (size_t k = 0; k < psi.size(); k++)
+						if (ms.particles[k].differing < m.particles[k].differing) { psi[k] = snapped[k]; n++; }
+					if (n > 0)
+						m = (psi == snapped) ? ms : verify(*centres, psi);
+					else
+						psi = t.psi;
+				}
+			}
+			for (size_t k = 0; k < psi.size(); k++)
+				if (psi[k] != t.psi[k]) r.psi_from_slope++;
+
+			// The descriptor on disk must hold what was decided: rewrite it if the
+			// last attempt was another
+			if (tried_slopes || (tried_truncated && centres != &t.truncated))
+			{
+				#pragma omp critical(stacks_to_virtual_write)
+				vparticles::writeDescriptor(tmp, t.mic, recipe, *centres, psi);
+			}
+			r.truncated = (centres == &t.truncated) && m.differing == 0;
 			r.doubled = m.doubled;
 			r.max_diff = m.max_diff;
 
@@ -1116,11 +1216,13 @@ private:
 				r.status = StackResult::DIFFERENT;
 				d << at_rounded.differing << " pixels differ (max |diff| " << at_rounded.max_diff << ")";
 				if (tried_truncated)
-					d << "; at truncated centres " << m.differing << " (max |diff| " << m.max_diff << ")";
-				// Which particles: at whichever centres come closer
-				const bool use_trunc = tried_truncated && m.differing <= at_rounded.differing;
-				r.particles = (use_trunc ? m : at_rounded).particles;
-				r.particles_truncated = use_trunc;
+					d << "; at truncated centres " << at_truncated.differing << " (max |diff| " << at_truncated.max_diff << ")";
+				if (tried_slopes)
+					d << "; with psi from whole-pixel tube slopes (" << r.psi_from_slope << " segments) "
+					  << m.differing << " (max |diff| " << m.max_diff << ")";
+				r.particles = m.particles;
+				for (size_t k = 0; k < psi.size(); k++) r.particles[k].psi_from_slope = (psi[k] != t.psi[k]);
+				r.particles_truncated = (centres == &t.truncated);
 				d << particleSummary(t, recipe, r);
 			}
 			else if (m.doubled > 0)
@@ -1134,6 +1236,8 @@ private:
 				d << "identical";
 			}
 			if (r.truncated) d << " at truncated centres";
+			if (r.psi_from_slope > 0 && m.differing == 0)
+				d << ", " << r.psi_from_slope << " segments with psi from whole-pixel tube slopes";
 			r.detail = d.str();
 			r.bytes_after = fileSize(tmp);
 

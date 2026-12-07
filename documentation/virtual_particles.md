@@ -441,10 +441,22 @@ often over a terabyte per project. `relion_stacks_to_virtual` reclaims that:
   and the background is every pixel off the tube axis. Where the axis passes
   through pixel centres (a tube between whole-pixel endpoints at a slope such
   as 1/3), whether those pixels are on it hinges on the last bits of psi.
-  `relion_preprocess` had psi at full precision; the `*_extract.star` keeps
-  five or six decimals, so background mean and stddev, and with them every
+  `relion_preprocess` had psi at full precision; the `*_extract.star` keeps 8
+  significant digits, so background mean and stddev, and with them every
   pixel of the segment, can change by about 1e-3, which float16 makes visible.
-  The test `test_particle_report_points_at_the_helical_mask_edge` shows it.
+- **Helical psi from the tube's slope.** Pixel centres lie exactly on a
+  segment's axis only when the axis has a whole-number slope p/q (|p|, |q| at
+  most half the box): the tube was picked between whole-pixel endpoints.
+  `relion_preprocess` set psi to `-RAD2DEG(atan2(dy, dx))` of those endpoints,
+  and the angles of such slopes lie far apart (at least ~0.007 degrees for a
+  128 pixel box), so the recorded psi gives the full value back. A helical
+  stack not reproduced is tried again with each segment's psi snapped, within
+  1e-4 degrees, to the nearest such angle; each segment keeps whichever psi
+  reproduces it, and the descriptor records that psi (descriptors keep psi
+  at full precision; the STAR files are not touched). The job's report counts
+  the stacks reproduced this way. On a sample of a tau job (box 768 -> 128,
+  float16) the slope angle accounted for every one of the 80 tubes whose
+  segments failed, and for none of the 292 that matched.
 
 On the tutorial's three Extract jobs (13,655 particles, written by a 5.0 beta):
 628.5 MB of stacks became 417 KB of descriptors; a downstream Select set read
