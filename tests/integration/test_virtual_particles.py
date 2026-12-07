@@ -844,6 +844,42 @@ def test_helical_psi_comes_back_from_the_tube_slope(relion_bin, filaments):
     assert np.array_equal(before, materialise(relion_bin, project, star, "after_sloped"))
 
 
+def test_rebuilding_helical_stacks_takes_psi_as_the_job_did(relion_bin, filaments):
+    """An unreadable helical stack cannot say which psi relion_preprocess
+    normalised its segments with; the job's readable stacks can. Cut from
+    tubes, psi came from their slopes; re-extracted, from the STAR file. A job
+    none of whose readable stacks can tell is not rebuilt."""
+    project = filaments
+    sloped_tubes(project)
+    extract_job(relion_bin, project, "job030", HELICAL + DOWNSCALED_HELICAL)
+    star = project / "Extract/job030/particles.star"
+    before = materialise(relion_bin, project, star, "before_slopes")
+    # Re-extraction reads psi from the STAR file: there the recorded psi is the right one
+    extract_job(relion_bin, project, "job031", ["--reextract_data_star", "Extract/job030/particles.star",
+                "--helix", "--helical_outer_diameter", "60"] + DOWNSCALED_HELICAL)
+    restar = project / "Extract/job031/particles.star"
+    rebefore = materialise(relion_bin, project, restar, "before_recorded")
+    cut, re = stack_files(project, "job030"), stack_files(project, "job031")
+    cut[1].write_bytes(cut[1].read_bytes()[:500])
+    re[1].write_bytes(re[1].read_bytes()[:500])
+
+    out = convert(relion_bin, project, "--rebuild_unreadable", "--convert")
+    assert "rebuilt from the micrograph, unverified, 20 segments with psi from whole-pixel tube slopes" in out, out
+    rebuilt = out[out.index("Extract/job031/"):]
+    assert "rebuilt from the micrograph, unverified\n" in rebuilt and "whole-pixel tube slopes" not in rebuilt, out
+    assert all(is_descriptor(p) for p in cut + re), out
+    assert np.array_equal(before, materialise(relion_bin, project, star, "after_slopes"))
+    assert np.array_equal(rebefore, materialise(relion_bin, project, restar, "after_recorded"))
+
+    # Every stack unreadable: nothing to tell by
+    extract_job(relion_bin, project, "job032", HELICAL + DOWNSCALED_HELICAL)
+    for p in stack_files(project, "job032"):
+        p.write_bytes(p.read_bytes()[:500])
+    out = convert(relion_bin, project, "--job", "Extract/job032", "--rebuild_unreadable", "--convert")
+    assert out.count("not rebuilt: cannot tell whether relion_preprocess took psi from the tubes' slopes") == 2, out
+    assert not any(is_descriptor(p) for p in stack_files(project, "job032"))
+
+
 def test_particle_report_on_helical_segments(relion_bin, filaments):
     """A damaged segment stays different; the segments whose psi had to come
     from the slope of their tube are reproduced with it, and say so."""

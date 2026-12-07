@@ -409,7 +409,14 @@ often over a terabyte per project. `relion_stacks_to_virtual` reclaims that:
   particle; nothing else can be checked, so the job's report counts these as
   "rebuilt unverified" and `virtual_conversion.log` marks them so. A stack is
   not rebuilt if the job's verified stacks do not settle how it was cut or what
-  its pixel size is.
+  its pixel size is. Helical segments also need their psi settled when it
+  changes their particles (see "Helical psi from the tube's slope" below):
+  segments cut from tubes were normalised with the slope's psi, re-extracted
+  ones with the STAR file's. The job's readable stacks tell, by segments
+  reproduced exactly with one psi and not with the other; if none of the
+  segments verified so far says, the snapped psi is tried on verified stacks
+  until one does. A job whose segments show both, or none, has such stacks
+  kept.
 - **Left alone:** dust-removed, phase-flipped, CTF-premultiplied and 3D
   extractions; jobs without a `note.txt`; stacks whose micrograph is gone.
 - **Verification does not fill the cache**: it computes particles directly.

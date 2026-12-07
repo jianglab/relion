@@ -273,6 +273,9 @@ struct StackResult {
 	std::vector<ParticleCheck> particles;   ///< DIFFERENT stacks: each particle, at the centres reported
 	bool particles_truncated = false;       ///< ... which are the truncated ones
 	long psi_from_slope = 0;                ///< helical segments whose psi was taken from their tube's whole-pixel slope
+	// Segments reproduced exactly with one psi and not with the other: what the
+	// job says about where relion_preprocess's psi came from (--rebuild_unreadable)
+	long slope_needed = 0, recorded_needed = 0;
 };
 
 /// First informative line of an error message (REPORT_ERROR texts may start with a bare "ERROR:")
@@ -889,6 +892,93 @@ private:
 			{ t.skip = "stack box size does not match the recorded recipe"; return; }
 	}
 
+	/// Each psi replaced by the angle of the whole-number slope it was recorded from, if any (see slopeAngle).
+	std::vector<double> snappedPsi(const std::vector<double>& psi) const
+	{
+		std::vector<double> out(psi.size());
+		for (size_t k = 0; k < psi.size(); k++) out[k] = slopeAngle(psi[k]);
+		return out;
+	}
+
+	static bool sameValues(const MultidimArray<RFLOAT>& a, const MultidimArray<RFLOAT>& b)
+	{
+		if (NZYXSIZE(a) != NZYXSIZE(b)) return false;
+		for (long n = 0; n < NZYXSIZE(a); n++)
+			if (DIRECT_MULTIDIM_ELEM(a, n) != DIRECT_MULTIDIM_ELEM(b, n)) return false;
+		return true;
+	}
+
+	/// The particles of a stack's micrograph with these centres and psi (through a scratch descriptor).
+	void computeFor(const StackTask& t, const vparticles::Recipe& recipe,
+	                const std::vector<std::pair<long, long> >& centres, const std::vector<double>& psi,
+	                std::vector<MultidimArray<RFLOAT> >& out) const
+	{
+		const std::string tmp = tmpNameFor(t.stack) + ".psi";
+		try
+		{
+			#pragma omp critical(stacks_to_virtual_write)
+			vparticles::writeDescriptor(tmp, t.mic, recipe, centres, psi);
+			vparticles::computeParticles(tmp, out);
+			vparticles::forget(tmp);
+		}
+		catch (RelionError&) { unlink(tmp.c_str()); throw; }
+		unlink(tmp.c_str());
+	}
+
+	/* No segment of the job settled where psi came from (every stack was
+	 * reproduced with the recorded psi, and the snapped one was never tried).
+	 * Try it on the verified stacks whose psi would snap, until a segment
+	 * reproduced with the recorded psi is not reproduced with the snapped one.
+	 * Returns how many such segments were found (0 or a few). */
+	long probeRecordedPsi(const vparticles::Recipe& recipe_in, const std::vector<StackTask>& tasks,
+	                      const std::vector<StackResult>& results) const
+	{
+		std::vector<size_t> candidates;
+		for (size_t i = 0; i < results.size(); i++)
+		{
+			const StackResult& r = results[i];
+			if ((r.status != StackResult::IDENTICAL && r.status != StackResult::FLOAT16_FIX) || r.psi_from_slope > 0) continue;
+			if (snappedPsi(tasks[i].psi) != tasks[i].psi) candidates.push_back(i);
+		}
+		long found = 0;
+		#pragma omp parallel for schedule(dynamic) num_threads(nr_threads)
+		for (long c = 0; c < (long)candidates.size(); c++)
+		{
+			long seen;
+			#pragma omp atomic read
+			seen = found;
+			if (seen > 0) continue;
+			const StackTask& t = tasks[candidates[c]];
+			const StackResult& r = results[candidates[c]];
+			try
+			{
+				Image<RFLOAT> real;
+				if (real.read(t.stack) < 0) continue;
+				vparticles::Recipe recipe = recipe_in;
+				recipe.angpix = r.angpix;
+				recipe.helical_radius = t.helical_radius;
+				const std::vector<double> snapped = snappedPsi(t.psi);
+				std::vector<MultidimArray<RFLOAT> > virt;
+				computeFor(t, recipe, r.truncated ? t.truncated : t.centres, snapped, virt);
+				const size_t slice = (size_t)XSIZE(real()) * YSIZE(real());
+				long n = 0;
+				for (size_t k = 0; k < virt.size(); k++)
+				{
+					if (snapped[k] == t.psi[k]) continue;   // reproduced with this psi already
+					for (size_t i = 0; i < slice; i++)
+					{
+						const RFLOAT s = DIRECT_MULTIDIM_ELEM(real(), k * slice + i), v = DIRECT_MULTIDIM_ELEM(virt[k], i);
+						if (s != v && !(recipe.float16 && isDoubledPixel(s, v))) { n++; break; }
+					}
+				}
+				#pragma omp atomic
+				found += n;
+			}
+			catch (RelionError&) {}
+		}
+		return found;
+	}
+
 	/* Replace the stacks that could not be read by descriptors (or, dry run,
 	 * check that they could be). Nothing can be compared with them, so what is
 	 * not per particle comes from the job: centres cut the way its verified
@@ -941,33 +1031,93 @@ private:
 			return (double)(float)p;
 		};
 
-		#pragma omp parallel for schedule(dynamic) num_threads(nr_threads)
-		for (long k = 0; k < (long)todo.size(); k++)
+		// Centres and pixel size of each stack to rebuild (cheap, serial)
+		std::vector<const std::vector<std::pair<long, long> >*> centres_of(todo.size());
+		std::vector<vparticles::Recipe> recipe_of(todo.size(), recipe_in);
+		std::vector<std::string> why_of(todo.size());
+		for (size_t k = 0; k < todo.size(); k++)
 		{
 			const StackTask& t = tasks[todo[k]];
-			StackResult& r = results[todo[k]];
-			std::string why;
-			const std::vector<std::pair<long, long> >* centres = &t.centres;
+			std::string& why = why_of[k];
+			centres_of[k] = &t.centres;
 			if (t.truncated != t.centres)
 			{
-				if (at_truncated > 0 && at_rounded == 0) centres = &t.truncated;
+				if (at_truncated > 0 && at_rounded == 0) centres_of[k] = &t.truncated;
 				else if (at_truncated == 0 && at_rounded == 0)
 					why = "cannot tell whether it was cut at rounded or truncated centres: no verified stack of the job says";
 				else if (at_truncated > 0)
 					why = "cannot tell whether it was cut at rounded or truncated centres: the job's verified stacks were cut both ways";
 			}
-			vparticles::Recipe recipe = recipe_in;
-			recipe.helical_radius = t.helical_radius;
-			if (why.empty()) recipe.angpix = pixelSize(t, why);
+			recipe_of[k].helical_radius = t.helical_radius;
+			if (why.empty()) recipe_of[k].angpix = pixelSize(t, why);
 			if (why.empty() && !exists(t.mic)) why = "micrograph missing";
-			if (why.empty() && recipe_in.helical && t.helical_radius <= 0.) why = "micrograph not in the job's input STAR file";
+			// (-1: unset; 0 is relion_preprocess's radius whenever it downscaled, see helicalBackgroundRadius)
+			if (why.empty() && recipe_in.helical && t.helical_radius < 0.) why = "micrograph not in the job's input STAR file";
+		}
+
+		// Helical segments: psi as recorded, or from the tubes' whole-pixel slopes
+		// (see slopeAngle)? Only stacks whose particles come out differently need
+		// to know, and the job's segments tell: those reproduced exactly with one
+		// psi and not with the other.
+		std::vector<std::vector<double> > snapped_of(todo.size());
+		std::vector<char> psi_matters(todo.size(), 0);
+		const bool helical_norm = recipe_in.helical && recipe_in.normalise;
+		if (helical_norm)
+		{
+			#pragma omp parallel for schedule(dynamic) num_threads(nr_threads)
+			for (long k = 0; k < (long)todo.size(); k++)
+			{
+				const StackTask& t = tasks[todo[k]];
+				snapped_of[k] = snappedPsi(t.psi);
+				if (!why_of[k].empty() || snapped_of[k] == t.psi) continue;
+				try
+				{
+					std::vector<MultidimArray<RFLOAT> > a, b;
+					computeFor(t, recipe_of[k], *centres_of[k], t.psi, a);
+					computeFor(t, recipe_of[k], *centres_of[k], snapped_of[k], b);
+					for (size_t p = 0; p < a.size() && p < b.size() && !psi_matters[k]; p++)
+						if (!sameValues(a[p], b[p])) psi_matters[k] = 1;
+				}
+				catch (RelionError&) {}   // the rebuild below says what is wrong
+			}
+		}
+		long slope_needed = 0, recorded_needed = 0;
+		for (size_t i = 0; i < results.size(); i++)
+		{
+			slope_needed += results[i].slope_needed;
+			recorded_needed += results[i].recorded_needed;
+		}
+		if (std::find(psi_matters.begin(), psi_matters.end(), 1) != psi_matters.end() &&
+		    slope_needed == 0 && recorded_needed == 0)
+			recorded_needed = probeRecordedPsi(recipe_in, tasks, results);
+		for (size_t k = 0; k < todo.size(); k++)
+		{
+			if (!psi_matters[k] || !why_of[k].empty()) continue;
+			if (slope_needed > 0 && recorded_needed > 0)
+				why_of[k] = "cannot tell whether relion_preprocess took psi from the tubes' slopes or from a STAR file:"
+				            " the job's segments show both";
+			else if (slope_needed == 0 && recorded_needed == 0)
+				why_of[k] = "cannot tell whether relion_preprocess took psi from the tubes' slopes or from a STAR file:"
+				            " no segment of the job's readable stacks says";
+		}
+		const bool use_slopes = slope_needed > 0 && recorded_needed == 0;
+
+		#pragma omp parallel for schedule(dynamic) num_threads(nr_threads)
+		for (long k = 0; k < (long)todo.size(); k++)
+		{
+			const StackTask& t = tasks[todo[k]];
+			StackResult& r = results[todo[k]];
+			const std::string& why = why_of[k];
+			const std::vector<std::pair<long, long> >* centres = centres_of[k];
+			const vparticles::Recipe& recipe = recipe_of[k];
 			if (!why.empty()) { r.detail += "; not rebuilt: " + why; continue; }
+			const std::vector<double>& psi = (psi_matters[k] && use_slopes) ? snapped_of[k] : t.psi;
 
 			const std::string tmp = tmpNameFor(t.stack);
 			try
 			{
 				#pragma omp critical(stacks_to_virtual_write)
-				vparticles::writeDescriptor(tmp, t.mic, recipe, *centres, t.psi);
+				vparticles::writeDescriptor(tmp, t.mic, recipe, *centres, psi);
 				// The micrograph must give every particle, at the recipe's size
 				std::vector<MultidimArray<RFLOAT> > virt;
 				vparticles::computeParticles(tmp, virt);
@@ -989,7 +1139,11 @@ private:
 			r.truncated = (centres == &t.truncated);
 			r.bytes_before = std::max(0LL, fileSize(t.stack));
 			r.bytes_after = fileSize(tmp);
+			for (size_t p = 0; p < psi.size(); p++)
+				if (psi[p] != t.psi[p]) r.psi_from_slope++;
 			r.detail += std::string("; rebuilt from the micrograph, unverified") + (r.truncated ? ", at truncated centres" : "");
+			if (r.psi_from_slope > 0)
+				r.detail += ", " + integerToString(r.psi_from_slope) + " segments with psi from whole-pixel tube slopes";
 			if (do_convert)
 			{
 				// The damaged file goes: rename() only touches its directory entry
@@ -1189,7 +1343,13 @@ private:
 					const Match ms = verify(*centres, snapped);
 					long n = 0;
 					for (size_t k = 0; k < psi.size(); k++)
+					{
 						if (ms.particles[k].differing < m.particles[k].differing) { psi[k] = snapped[k]; n++; }
+						// What the job's segments say about their psi (for --rebuild_unreadable)
+						if (snapped[k] == t.psi[k]) continue;
+						if (ms.particles[k].differing == 0 && m.particles[k].differing > 0) r.slope_needed++;
+						if (m.particles[k].differing == 0 && ms.particles[k].differing > 0) r.recorded_needed++;
+					}
 					if (n > 0)
 						m = (psi == snapped) ? ms : verify(*centres, psi);
 					else
