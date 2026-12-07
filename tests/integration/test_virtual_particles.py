@@ -767,11 +767,10 @@ def test_converting_helical_segments(relion_bin, filaments):
     stacks = stack_files(project, "job020")
 
     out = convert(relion_bin, project, "--convert")
-    # psi comes back from the _extract.star text (six decimals), not from the
-    # value relion_preprocess held in memory, so a stack may legitimately fail
-    # verification; what must never happen is a stack converted with differences
-    converted = [p for p in stacks if is_descriptor(p)]
-    assert converted, out
+    # psi comes back from the _extract.star text, not from the value
+    # relion_preprocess held in memory; where that matters, from the slope of
+    # the tube's whole-pixel endpoints
+    assert all(is_descriptor(p) for p in stacks), out
     assert np.array_equal(before, materialise(relion_bin, project, star, "after_helical"))
 
 
@@ -808,36 +807,64 @@ def test_particle_report_names_the_particles_that_differ(relion_bin, project):
     assert all(r["mask_edge_pixels"] == "-1" for r in rows)   # not helical
 
 
-def test_particle_report_points_at_the_helical_mask_edge(relion_bin, filaments):
-    """Downscaled, relion_preprocess's helical tube radius is 0 (int / int): the
-    background is every pixel off the axis. Where the axis passes through
-    pixel centres (tubes at rational slopes), whether those pixels are on it
-    hinges on the last bits of psi, which the STAR file rounds. Those
-    segments, and only those, may fail verification: the slope 1/3 tube's
-    (psi -18.43494882...) do; the -1 tube's (psi 45, exact in any format)
-    do not; the steep tube has no pixel centres on its axis."""
-    project = filaments
-    tubes = {
-        "mic001": [((40, 40), (340, 140)), ((60, 250), (260, 50))],    # slopes 1/3 and -1
-        "mic002": [((30, 100), (330, 250)), ((180, 20), (187, 283))],  # 1/2, and steep
-    }
-    for name, ts in tubes.items():
+SLOPED_TUBES = {
+    "mic001": [((40, 40), (340, 140)), ((60, 250), (260, 50))],    # slopes 1/3 and -1
+    "mic002": [((30, 100), (330, 250)), ((180, 20), (187, 283))],  # 1/2, and steep
+}
+DOWNSCALED_HELICAL = ["--extract_size", "64", "--scale", "48", "--norm", "--bg_radius", "14",
+                      "--invert_contrast", "--float16"]
+
+
+def sloped_tubes(project):
+    for name, ts in SLOPED_TUBES.items():
         write_loop(project / "Coords" / f"{name}_tubes.star",
                    [("", ["CoordinateX", "CoordinateY"], [p for t in ts for p in t])])
-    extract_job(relion_bin, project, "job021", HELICAL + ["--extract_size", "64", "--scale", "48", "--norm",
-                "--bg_radius", "14", "--invert_contrast", "--float16"])
+
+
+def test_helical_psi_comes_back_from_the_tube_slope(relion_bin, filaments):
+    """Downscaled, relion_preprocess's helical tube radius is 0 (int / int): the
+    background is every pixel off the axis. Where the axis passes through
+    pixel centres, whether those pixels are on it hinges on digits of psi the
+    STAR file does not keep. The slope 1/3 and 1/2 tubes' segments are not
+    reproduced with the recorded psi (the -1 tube's psi, 45, is exact in any
+    format; the steep tube has no pixel centres on its axis). Their tubes had
+    whole-pixel endpoints, and the angle of that slope is the psi
+    relion_preprocess normalised with: every stack converts."""
+    project = filaments
+    sloped_tubes(project)
+    extract_job(relion_bin, project, "job021", HELICAL + DOWNSCALED_HELICAL)
+    star = project / "Extract/job021/particles.star"
+    before = materialise(relion_bin, project, star, "before_sloped")
+    stacks = stack_files(project, "job021")
+
+    out = convert(relion_bin, project, "--convert")
+    assert "2 identical" in out, out
+    assert "2 stacks reproduced with the psi of 39 segments taken from their tubes' whole-pixel slopes" in out, out
+    assert all(is_descriptor(p) for p in stacks), out
+    assert np.array_equal(before, materialise(relion_bin, project, star, "after_sloped"))
+
+
+def test_particle_report_on_helical_segments(relion_bin, filaments):
+    """A damaged segment stays different; the segments whose psi had to come
+    from the slope of their tube are reproduced with it, and say so."""
+    project = filaments
+    sloped_tubes(project)
+    extract_job(relion_bin, project, "job022", HELICAL + DOWNSCALED_HELICAL)
+    stacks = stack_files(project, "job022")
+    with open(stacks[0], "r+b") as f:     # mic001, float16: one pixel of the first segment (tube 1)
+        f.seek(1024 + 2 * 1000)
+        f.write(np.float16(77.0).tobytes())
 
     out = convert(relion_bin, project, "--particle_report", "report.tsv")
+    assert "1 DIFFERENT" in out and "1 of 37 particles differ" in out, out
     rows = read_report(project / "report.tsv")
-    assert all(int(r["mask_edge_pixels"]) >= 0 and r["tube"] != "-1" and r["psi"] for r in rows), rows
+    assert len(rows) == 37
+    assert all(int(r["mask_edge_pixels"]) >= 0 and r["tube"] in ("1", "2") and r["psi"] for r in rows), rows
     differ = [r for r in rows if int(r["differing_pixels"]) > 0]
-    assert differ, out
-    assert all(int(r["mask_edge_pixels"]) > 0 for r in differ), (out, differ)
-    # differing only through normalisation: stack = a * virtual + b, a near 1, b near 0
-    assert all(abs(float(r["fit_a"]) - 1) < 0.01 and abs(float(r["fit_b"])) < 0.01 for r in differ), differ
-    assert {r["tube"] for r in differ if r["stack"].endswith("mic001.mrcs")} == {"1"}, differ
-    assert all(int(r["differing_pixels"]) == 0 for r in rows if r["mask_edge_pixels"] == "0"), rows
-    assert "with pixels on the edge of the helical background mask: " in out, out
+    assert [(r["particle"], r["differing_pixels"]) for r in differ] == [("1", "1")], differ
+    # tube 1 (slope 1/3) with psi from the slope, tube 2 (psi 45) as recorded
+    assert {r["psi_from_slope"] for r in rows if r["tube"] == "1" and r["particle"] != "1"} == {"1"}, rows
+    assert {r["psi_from_slope"] for r in rows if r["tube"] == "2"} == {"0"}, rows
 
 
 # ---------------------------------------------------------------------------
