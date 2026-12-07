@@ -18,8 +18,10 @@
  * project (see src/virtualize_project.h), first as a dry run, then - after a
  * confirmation - converting. The work runs as a separate background process
  * with its log in the project, so the GUI stays responsive, and closing the
- * window (or the GUI) does not stop it. The window also shows the equivalent
- * command line, to run on a cluster node instead.
+ * window (or the GUI) does not stop it. Ticked "Submit to Slurm", it goes to a
+ * Slurm queue instead (RELION's own Slurm script, slurm_script.h), and the
+ * window follows its log. A dry run can check a sample of each Extract job's
+ * stacks only. The window also shows the equivalent command line.
  */
 // `modal`: opened from a modal window (Manage projects), which would otherwise
 // keep every event from it.

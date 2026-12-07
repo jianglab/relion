@@ -9,6 +9,7 @@
 
 #include "gui_virtualize.h"
 #include "src/virtualize_project.h"
+#include "src/slurm_script.h"
 
 #include <FL/Fl.H>
 #include <FL/fl_draw.H>
@@ -16,7 +17,9 @@
 #include <FL/Fl_Box.H>
 #include <FL/Fl_Button.H>
 #include <FL/Fl_Check_Button.H>
+#include <FL/Fl_Input.H>
 #include <FL/Fl_Int_Input.H>
+#include <FL/Fl_Menu_Item.H>
 #include <FL/Fl_Output.H>
 #include <FL/Fl_Text_Buffer.H>
 #include <FL/Fl_Text_Display.H>
@@ -30,7 +33,9 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -45,8 +50,10 @@ const char INTRO[] =
 
 struct VirtualizeWindow {
 	Fl_Window        *win;
-	Fl_Check_Button  *particles, *movies, *float16_fix, *rebuild_unreadable;
-	Fl_Int_Input     *threads;
+	Fl_Check_Button  *particles, *movies, *float16_fix, *rebuild_unreadable, *use_slurm;
+	Fl_Int_Input     *threads, *sample;
+	Fl_Input         *queue, *time_limit, *sbatch_args;
+	Fl_Button        *choose_queue;
 	Fl_Output        *command;
 	Fl_Button        *dry_btn, *convert_btn, *close_btn;
 	Fl_Box           *status;
@@ -55,11 +62,14 @@ struct VirtualizeWindow {
 
 	std::string project, log_path, status_text, command_text, title_text, project_text;
 	Fl_Box *project_box;
-	pid_t pid;
+	pid_t pid;            ///< the background process on this computer, or -1
+	std::string job_id;   ///< the Slurm job, or ""
+	std::string slurm_end;   ///< Slurm's last word on the job once it ended ("gone": no longer listed)
+	int   polls;
 	long  log_offset;
 
 	explicit VirtualizeWindow(const std::string &dir)
-		: project(dir), pid(-1), log_offset(0)
+		: project(dir), pid(-1), polls(0), log_offset(0)
 	{
 		// The introduction's height depends on the display's font: measure it,
 		// and lay everything else out below it
@@ -69,7 +79,7 @@ struct VirtualizeWindow {
 		fl_measure(INTRO, tw, th, 0);
 		int y = 10 + th + 8;
 		const int log_h = 320;
-		win = new Fl_Window(W, y + 26 + 26 * 3 + 10 + 22 + 26 + 10 + 30 + 10 + log_h + M,
+		win = new Fl_Window(W, y + 26 + 26 * 4 + 10 + 22 + 26 + 10 + 30 + 10 + log_h + M,
 		                    "Virtualize movie averages and particles");
 
 		Fl_Box *intro = new Fl_Box(M, 10, inner, th, INTRO);
@@ -100,15 +110,39 @@ struct VirtualizeWindow {
 		y += 26;
 		threads = new Fl_Int_Input(M + 60, y, 60, 24, "Threads:");
 		threads->value("8");
+		sample = new Fl_Int_Input(W - M - 60, y, 60, 24, "Dry run: check only this many stacks per Extract job:");
+		sample->value("0");
+		sample->tooltip("A dry run reads every stack and recomputes it from its micrograph, which takes long on a\n"
+		                "large project. With a number here, it checks that many stacks of each Extract job, spread\n"
+		                "evenly over its micrographs, and estimates the savings of the whole job from them.\n"
+		                "0: check every stack. Converting always checks every stack, whatever this says.");
+		y += 26;
+		use_slurm = new Fl_Check_Button(M, y, 145, 24, "Submit to Slurm");
+		use_slurm->tooltip("Run on a node of a Slurm queue instead of in the background on this computer, with\n"
+		                   "RELION's own Slurm script: one task with the threads above, memory from the queue's\n"
+		                   "nodes, and the site lines of RELION_SLURM_PREAMBLE (module loads, ...). The script is\n"
+		                   "kept beside the log in the project.");
+		const char *default_queue = getenv("RELION_QUEUE_NAME");
+		queue = new Fl_Input(M + 195, y, 100, 24, "Queue:");
+		queue->value(default_queue ? default_queue : "");
+		queue->tooltip("The Slurm partition; empty: the cluster's default.");
+		choose_queue = new Fl_Button(M + 297, y, 60, 24, "Choose");
+		choose_queue->callback(cb_choose_queue, this);
+		time_limit = new Fl_Input(M + 425, y, 75, 24, "Time:");
+		time_limit->tooltip("Slurm time limit (--time), e.g. 1-00:00:00; empty: the queue's default.\n"
+		                    "A job stopped at its limit leaves the stacks it has not reached as they are.");
+		sbatch_args = new Fl_Input(M + 575, y, inner - 575, 24, "sbatch:");
+		sbatch_args->tooltip("More sbatch options, as you would type them, e.g. --account=mylab");
 		for (Fl_Widget *w : {(Fl_Widget *)particles, (Fl_Widget *)movies, (Fl_Widget *)float16_fix,
-		                     (Fl_Widget *)rebuild_unreadable, (Fl_Widget *)threads})
+		                     (Fl_Widget *)rebuild_unreadable, (Fl_Widget *)threads, (Fl_Widget *)sample,
+		                     (Fl_Widget *)use_slurm})
 		{
 			w->callback(cb_options, this);
 			w->when(FL_WHEN_CHANGED);
 		}
 		y += 26 + 10 + 22;   // room for the label above the command line
 
-		command = new Fl_Output(M, y, inner, 26, "Command line, to run on a cluster node instead:");
+		command = new Fl_Output(M, y, inner, 26, "Equivalent command line:");
 		command->align(FL_ALIGN_TOP_LEFT);
 		command->textsize(12);
 		y += 26 + 10;
@@ -143,7 +177,7 @@ struct VirtualizeWindow {
 		win->show();
 	}
 
-	bool running() const { return pid >= 0; }
+	bool running() const { return pid >= 0 || !job_id.empty(); }
 
 	/// Point the window at a project (only while nothing is running)
 	void setProject(const std::string &dir)
@@ -172,6 +206,7 @@ struct VirtualizeWindow {
 		o.rebuild_unreadable = rebuild_unreadable->value();
 		o.convert = convert;
 		o.threads = atoi(threads->value());
+		o.sample = atoi(sample->value());
 		return o;
 	}
 
@@ -182,9 +217,13 @@ struct VirtualizeWindow {
 		for (size_t i = 0; i < c.size(); i++)
 			command_text += (i ? " ; " : "") + c[i];
 		command->value(command_text.empty() ? "(nothing selected)" : command_text.c_str());
-		const bool can_run = !c.empty() && pid < 0;
+		const bool can_run = !c.empty() && !running();
 		if (can_run) { dry_btn->activate(); convert_btn->activate(); }
 		else { dry_btn->deactivate(); convert_btn->deactivate(); }
+		if (particles->value()) sample->activate(); else sample->deactivate();
+		for (Fl_Widget *w : {(Fl_Widget *)queue, (Fl_Widget *)choose_queue, (Fl_Widget *)time_limit,
+		                     (Fl_Widget *)sbatch_args})
+			if (use_slurm->value()) w->activate(); else w->deactivate();
 	}
 
 	void setStatus(const std::string &s)
@@ -198,6 +237,7 @@ struct VirtualizeWindow {
 	{
 		const relion_virtualize::Options o = options(convert);
 		if (relion_virtualize::commands(o, project).empty()) return;
+		if (use_slurm->value()) { submit(o); return; }
 		log_path = relion_virtualize::logPath(project, convert);
 
 		const int fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -227,11 +267,93 @@ struct VirtualizeWindow {
 		}
 		close(fd);
 		pid = child;
-		log_offset = 0;
-		buffer->text("");
-		updateCommand();
+		started();
 		setStatus(std::string(convert ? "Converting" : "Dry run") + " running; log: " + logName());
+	}
+
+	void started()
+	{
+		log_offset = 0;
+		polls = 0;
+		slurm_end.clear();
+		buffer->text("");
+		status->labelcolor(FL_FOREGROUND_COLOR);
+		updateCommand();
 		Fl::add_timeout(1.0, cb_poll, this);
+	}
+
+	static std::string shellQuote(const std::string &s)
+	{
+		std::string out = "'";
+		for (size_t i = 0; i < s.size(); i++)
+		{
+			if (s[i] == '\'') out += "'\\''";
+			else out += s[i];
+		}
+		return out + "'";
+	}
+
+	/// Standard output and error of a short shell command; its exit status in `status`
+	static std::string capture(const std::string &cmd, int &status)
+	{
+		std::string out;
+		status = -1;
+		FILE *p = popen((cmd + " 2>&1").c_str(), "r");
+		if (p == NULL) return out;
+		char buf[512];
+		while (fgets(buf, sizeof(buf), p)) out += buf;
+		status = pclose(p);
+		return out;
+	}
+
+	/// The run as a Slurm job: the script beside the log, handed to sbatch
+	void submit(const relion_virtualize::Options &o)
+	{
+		const std::string log = relion_virtualize::logPath(project, o.convert);
+		relion_virtualize::Queue q;
+		q.partition = queue->value();
+		q.time = time_limit->value();
+		q.args = sbatch_args->value();
+		std::string text, error;
+		if (!relion_virtualize::slurmScript(o, project, log, q, text, error))
+		{
+			fl_alert("Cannot submit to Slurm:\n%s", error.c_str());
+			return;
+		}
+		const std::string script_path = relion_virtualize::slurmScriptPath(log);
+		{
+			std::ofstream f(script_path.c_str());
+			if (!(f << text))
+			{
+				fl_alert("Cannot write the Slurm script %s.", script_path.c_str());
+				return;
+			}
+		}
+		int st;
+		const std::string answer = capture("sbatch " + shellQuote(script_path), st);
+		const std::string id = relion_virtualize::submittedJobId(answer);
+		if (st != 0 || id.empty())
+		{
+			unlink(script_path.c_str());
+			fl_alert("sbatch did not take the job:\n%s", answer.c_str());
+			return;
+		}
+		log_path = log;
+		job_id = id;
+		started();
+		buffer->text(("Submitted Slurm job " + job_id + " (" + script_path.substr(script_path.find_last_of('/') + 1) +
+		              "); its output follows when it starts.\n").c_str());
+		setStatus(std::string(o.convert ? "Converting" : "Dry run") + " as Slurm job " + job_id + "; log: " + logName());
+	}
+
+	/// The Slurm job's state, "" once Slurm no longer lists it, "?" if Slurm cannot be asked
+	std::string slurmState() const
+	{
+		int st;
+		std::string out = capture("squeue -h -j " + job_id + " -o %T", st);
+		while (!out.empty() && (out[out.size() - 1] == '\n' || out[out.size() - 1] == ' ')) out.erase(out.size() - 1);
+		if (st != 0) return (out.find("Invalid job id") != std::string::npos) ? "" : "?";
+		return out;
 	}
 
 	/// Append what the log gained since last time; notice the process ending.
@@ -266,19 +388,51 @@ struct VirtualizeWindow {
 			}
 		}
 
-		int st = 0;
-		if (waitpid(pid, &st, WNOHANG) == pid)
+		char *all = buffer->text();
+		const std::string text = all ? all : "";
+		free(all);
+
+		bool ended = false, lost = false;
+		if (pid >= 0)
 		{
-			pid = -1;
+			int st = 0;
+			if (waitpid(pid, &st, WNOHANG) == pid) { pid = -1; ended = true; }
+		}
+		else if (!job_id.empty())
+		{
+			if (text.find("=== finished ===") != std::string::npos) ended = true;
+			else if (!slurm_end.empty())
+			{
+				// Slurm said the job ended, and the log has been read since: it
+				// did not finish (cancelled, out of time or memory, ...)
+				ended = lost = true;
+				buffer->append(("\nSlurm job " + job_id + " ended" + (slurm_end == "gone" ? "" : " (" + slurm_end + ")") +
+				                " before the run finished.\n").c_str());
+			}
+			else if (polls++ % 10 == 0)
+			{
+				// Slurm is asked now and then; a job that ends without finishing leaves no line in the log
+				const std::string state = slurmState();
+				if (state.empty() || (state != "?" && state != "PENDING" && state != "RUNNING" && state != "CONFIGURING" &&
+				                      state != "COMPLETING" && state != "SUSPENDED" && state != "REQUEUED" && state != "RESIZING"))
+					slurm_end = state.empty() ? "gone" : state;   // decided at the next poll, after its last lines
+				else if (state != "?")
+				{
+					const std::string s = status_text.substr(0, status_text.find(" as Slurm job "));
+					setStatus(s + " as Slurm job " + job_id + " (" + state + "); log: " + logName());
+				}
+			}
+		}
+		if (ended)
+		{
+			job_id.clear();
 			// Skipped jobs keep their files; make that impossible to miss
-			char *all = buffer->text();
-			const std::string text = all ? all : "";
-			free(all);
-			const bool warned = text.find(" WARNING: ") != std::string::npos ||
+			const bool warned = lost || text.find(" WARNING: ") != std::string::npos ||
 			                    text.find("DIFFERENT") != std::string::npos ||
 			                    text.find("[exit 0]") == std::string::npos;
-			setStatus(std::string(warned ? "Finished WITH WARNINGS (some files kept; see the log below): "
-			                             : "Finished; log: ") + logName());
+			setStatus(std::string(lost ? "Did NOT finish (see the log below): "
+			                           : warned ? "Finished WITH WARNINGS (some files kept; see the log below): "
+			                                    : "Finished; log: ") + logName());
 			if (warned) status->labelcolor(FL_RED); else status->labelcolor(FL_FOREGROUND_COLOR);
 			updateCommand();
 			return;
@@ -292,6 +446,28 @@ struct VirtualizeWindow {
 	static void cb_poll(void *v) { ((VirtualizeWindow *)v)->poll(); }
 	static void cb_dry(Fl_Widget *, void *v) { ((VirtualizeWindow *)v)->start(false); }
 
+	// Slurm's queues, asked when clicked so that the idle counts are current
+	static void cb_choose_queue(Fl_Widget *b, void *v)
+	{
+		VirtualizeWindow *w = (VirtualizeWindow *)v;
+		const std::vector<slurmscript::Partition> parts = slurmscript::partitions();
+		if (parts.empty())
+		{
+			fl_message("Slurm did not list any queues (sinfo).");
+			return;
+		}
+		std::vector<std::string> labels;
+		for (size_t i = 0; i < parts.size(); i++) labels.push_back(parts[i].label());
+		std::vector<Fl_Menu_Item> items(parts.size() + 1);  // zero-filled: the last one ends the menu
+		for (size_t i = 0; i < parts.size(); i++)
+		{
+			items[i].text = labels[i].c_str();
+			if (!parts[i].up) items[i].flags = FL_MENU_INACTIVE;
+		}
+		const Fl_Menu_Item *m = items[0].popup(b->x(), b->y() + b->h());
+		if (m != NULL) w->queue->value(parts[m - &items[0]].name.c_str());
+	}
+
 	static void cb_convert(Fl_Widget *, void *v)
 	{
 		VirtualizeWindow *w = (VirtualizeWindow *)v;
@@ -304,7 +480,8 @@ struct VirtualizeWindow {
 			"   their movies: keep those safe - they become the only copy of the data.\n"
 			" - Files that are not reproduced bit for bit are kept.\n\n"
 			"This reads every stack and regenerates every micrograph it replaces, which can\n"
-			"take hours for a large project; it runs in the background.",
+			"take hours for a large project; it runs in the background (or on Slurm, if\n"
+			"ticked). The dry run's sample does not apply: every stack is checked.",
 			"Cancel", "Convert", NULL);
 		if (ret == 1) w->start(true);
 	}
@@ -312,10 +489,13 @@ struct VirtualizeWindow {
 	static void cb_close(Fl_Widget *, void *v)
 	{
 		VirtualizeWindow *w = (VirtualizeWindow *)v;
-		if (w->pid >= 0)
+		if (w->running())
 		{
-			const int ret = fl_choice("The conversion is still running. It will carry on in the background\n"
-			                          "after this window closes; its log is %s.",
+			const int ret = fl_choice(w->job_id.empty()
+			                          ? "The conversion is still running. It will carry on in the background\n"
+			                            "after this window closes; its log is %s."
+			                          : "The conversion is still on the Slurm queue, and carries on after this\n"
+			                            "window closes; its log is %s.",
 			                          "Keep window", "Close window", NULL, w->log_path.c_str());
 			if (ret != 1) return;
 		}

@@ -398,3 +398,64 @@ TEST_CASE("Virtualize: the script runs every step and survives awkward paths", "
 	CHECK(out.find("[exit 0] relion_movie_averages_to_virtual") != std::string::npos);
 	CHECK(out.find("=== finished ===") != std::string::npos);
 }
+
+
+TEST_CASE("Virtualize: a dry run can check a sample of each job's stacks", "[cleanup][virtualize]")
+{
+	relion_virtualize::Options o;
+	o.sample = 20;
+	std::vector<std::string> c = relion_virtualize::commands(o, ".");
+	REQUIRE(c.size() == 2);
+	CHECK(c[0].find(" --sample 20") != std::string::npos);
+	CHECK(c[1].find("--sample") == std::string::npos);   // particles only
+	// Converting checks every stack, whatever the dry run sampled
+	o.convert = true;
+	CHECK(relion_virtualize::commands(o, ".")[0].find("--sample") == std::string::npos);
+	o.convert = false;
+	o.sample = 0;
+	CHECK(relion_virtualize::commands(o, ".")[0].find("--sample") == std::string::npos);
+}
+
+TEST_CASE("Virtualize: the run as a Slurm job", "[cleanup][virtualize]")
+{
+	relion_virtualize::Options o;
+	o.threads = 12;
+	o.convert = true;
+	relion_virtualize::Queue q;
+	q.partition = "cpu";
+	q.time = "2-00:00:00";
+	q.args = "--account=lab";
+	const std::string log = "/data/p/virtualization_20261207_101010_convert.log";
+	std::string text, error;
+	REQUIRE(relion_virtualize::slurmScript(o, "/data/p", log, q, text, error));
+	CHECK(text.find("#!/bin/bash") == 0);
+	CHECK(text.find("XXX") == std::string::npos);   // every placeholder filled
+	CHECK(text.find("#SBATCH --partition=cpu\n") != std::string::npos);
+	CHECK(text.find("#SBATCH --cpus-per-task=12\n") != std::string::npos);
+	CHECK(text.find("#SBATCH --ntasks=1\n") != std::string::npos);
+	CHECK(text.find("#SBATCH --output=" + log + "\n") != std::string::npos);
+	CHECK(text.find("#SBATCH --error=" + log + "\n") != std::string::npos);
+	CHECK(text.find("#SBATCH --time=2-00:00:00\n") != std::string::npos);
+	CHECK(text.find("#SBATCH --account=lab\n") != std::string::npos);
+	CHECK(text.find("#SBATCH --job-name=virtualize\n") != std::string::npos);
+	CHECK(text.find("#SBATCH --mem") != std::string::npos);   // always asked for
+	// The commands in their order, converting, ending with the line the GUI waits for
+	const size_t p = text.find("relion_stacks_to_virtual --project /data/p --j 12");
+	const size_t m = text.find("relion_movie_averages_to_virtual --project /data/p --j 12");
+	REQUIRE(p != std::string::npos);
+	REQUIRE(m != std::string::npos);
+	CHECK(p < m);
+	CHECK(text.find("--convert") != std::string::npos);
+	CHECK(text.find("=== finished ===") != std::string::npos);
+	CHECK(text.find("mpirun") == std::string::npos);
+
+	// No partition: the cluster's default, so no --partition line
+	q.partition.clear();
+	REQUIRE(relion_virtualize::slurmScript(o, "/data/p", log, q, text, error));
+	CHECK(text.find("--partition") == std::string::npos);
+
+	CHECK(relion_virtualize::slurmScriptPath(log) == "/data/p/virtualization_20261207_101010_convert.sh");
+	CHECK(relion_virtualize::submittedJobId("Submitted batch job 4242\n") == "4242");
+	CHECK(relion_virtualize::submittedJobId("Submitted batch job 77 on cluster c1\n") == "77");
+	CHECK(relion_virtualize::submittedJobId("sbatch: error: invalid partition specified: x\n") == "");
+}

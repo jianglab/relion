@@ -289,10 +289,15 @@ public:
 		accept_fix = parser.checkOption("--accept_float16_fix", "Also convert float16 stacks whose only differences are pixels corrupted by the pre-5.0 float16 writer");
 		rebuild_unreadable = parser.checkOption("--rebuild_unreadable", "Also replace stacks that cannot be read (I/O errors, damaged files) by descriptors computed from their micrographs. These cannot be verified against the stack; without this option they are reported and kept");
 		nr_threads = textToInteger(parser.getOption("--j", "Number of threads", "1"));
-		max_stacks = textToInteger(parser.getOption("--max_stacks", "Consider at most this many stacks per job (for a trial run; -1: all)", "-1"));
+		sample = textToInteger(parser.getOption("--sample", "Dry run only: check this many stacks per job, spread evenly over its micrographs, and estimate the savings of the whole job from them (0: check every stack)", "0"));
+		max_stacks = textToInteger(parser.getOption("--max_stacks", "Consider at most this many stacks per job, the first ones (for a trial run; -1: all)", "-1"));
 		verb = textToInteger(parser.getOption("--verb", "Verbosity", "1"));
 		if (parser.checkForErrors())
 			REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
+		if (sample > 0 && do_convert)
+			REPORT_ERROR("--sample is for a dry run: converting checks, and replaces, every stack");
+		if (sample > 0 && max_stacks > 0)
+			REPORT_ERROR("Give --sample or --max_stacks, not both");
 	}
 
 	void run()
@@ -339,15 +344,20 @@ public:
 			REPORT_ERROR("No Extract jobs found in " + fn_project);
 
 		std::cout << (do_convert ? " Converting" : " Checking (dry run; nothing will be written)")
-		          << " " << jobs.size() << " Extract job(s) in " << fn_project << std::endl;
+		          << " " << jobs.size() << " Extract job(s) in " << fn_project;
+		if (sample > 0) std::cout << ", a sample of up to " << sample << " stacks per job";
+		std::cout << std::endl;
 
 		long long total_before = 0, total_after = 0, total_saved = 0;
+		double est_before = 0, est_after = 0;
+		long sampled_stacks = 0, all_stacks = 0;
 		for (size_t j = 0; j < jobs.size(); j++)
 		{
 			std::string job = jobs[j];
 			while (job.size() > 1 && job[job.size() - 1] == '/') job.erase(job.size() - 1);
 			long long before = 0, after = 0;
 			std::string skipped;
+			job_checked = job_total = 0;
 			try
 			{
 				skipped = processJob(job, before, after);
@@ -357,18 +367,34 @@ public:
 				// One damaged job (an unreadable STAR file, ...) must not stop the others
 				skipped = "error: " + firstLine(e.msg);
 				before = after = 0;
+				job_checked = job_total = 0;
 				std::cout << "   skipped: " << skipped << std::endl;
 			}
 			if (!skipped.empty()) skipped_jobs.push_back(job + ": " + skipped);
 			total_before += before;
 			total_after += after;
+			// What the job's sample says about all its stacks
+			const double scale = (job_checked > 0) ? (double)job_total / job_checked : 1.;
+			est_before += before * scale;
+			est_after += after * scale;
+			sampled_stacks += job_checked;
+			all_stacks += job_total;
 		}
 		total_saved = total_before - total_after;
 
-		std::cout << std::endl << " Total: " << humanBytes(total_before) << " of stacks "
+		std::cout << std::endl << " Total" << (sample > 0 ? " for the sample" : "") << ": "
+		          << humanBytes(total_before) << " of stacks "
 		          << (do_convert ? "replaced by " : "can be replaced by ") << humanBytes(total_after)
 		          << " of descriptors, " << (do_convert ? "saving " : "which would save ")
 		          << humanBytes(total_saved) << "." << std::endl;
+		if (sample > 0)
+		{
+			std::cout << " Estimated for every stack (" << sampled_stacks << " of " << all_stacks << " checked): about "
+			          << humanBytes(est_before) << " of stacks can be replaced by about " << humanBytes(est_after)
+			          << " of descriptors, which would save about " << humanBytes(est_before - est_after) << "." << std::endl
+			          << " The stacks not in the sample were not checked: a full dry run or the conversion checks each one,"
+			          << std::endl << " and keeps any that is not reproduced exactly." << std::endl;
+		}
 		if (!skipped_jobs.empty())
 		{
 			std::cout << " WARNING: " << skipped_jobs.size() << " of " << jobs.size()
@@ -432,7 +458,17 @@ private:
 	IOParser parser;
 	std::string fn_project, jobs_arg;
 	bool do_convert, accept_fix, rebuild_unreadable;
-	int nr_threads, max_stacks, verb;
+	int nr_threads, sample, max_stacks, verb;
+	long job_checked = 0, job_total = 0;   // --sample: stacks of the current job checked, and in all
+
+	/// k of n items spread evenly: the middle of each of k equal parts
+	static std::vector<size_t> spread(size_t n, size_t k)
+	{
+		std::vector<size_t> out;
+		if (k >= n) { for (size_t i = 0; i < n; i++) out.push_back(i); return out; }
+		for (size_t i = 0; i < k; i++) out.push_back((size_t)(((2 * i + 1) * (unsigned long long)n) / (2 * k)));
+		return out;
+	}
 
 	// Per job, for helical recipes
 	std::map<std::string, double> mic_angpix;
@@ -487,6 +523,17 @@ private:
 		std::vector<std::string> stars;
 		findExtractStars(job, stars);
 		std::string source;
+		// --sample with one *_extract.star per micrograph (and so per stack):
+		// only the sample's are read, which on a large job takes long by itself
+		long sample_from = 0;   // *_extract.star files the sample was taken from; 0: all were read
+		if (sample > 0 && (long)stars.size() > sample)
+		{
+			std::vector<std::string> picked;
+			const std::vector<size_t> at = spread(stars.size(), sample);
+			for (size_t i = 0; i < at.size(); i++) picked.push_back(stars[at[i]]);
+			sample_from = stars.size();
+			stars.swap(picked);
+		}
 		if (!stars.empty())
 		{
 			source = "*_extract.star";
@@ -514,6 +561,23 @@ private:
 		for (std::map<std::string, std::vector<Row> >::const_iterator it = by_stack.begin(); it != by_stack.end(); ++it)
 			names.push_back(it->first);
 		if (max_stacks > 0 && (long)names.size() > max_stacks) names.resize(max_stacks);
+		if (sample > 0)
+		{
+			// Stacks in the job: counted, or, when only some *_extract.star
+			// files were read, estimated from the stacks those name
+			job_total = (sample_from > 0) ? (long)std::llround((double)sample_from * names.size() / stars.size())
+			                              : (long)names.size();
+			if ((long)names.size() > sample)
+			{
+				std::vector<std::string> picked;
+				const std::vector<size_t> at = spread(names.size(), sample);
+				for (size_t i = 0; i < at.size(); i++) picked.push_back(names[at[i]]);
+				names.swap(picked);
+			}
+			job_checked = names.size();
+			std::cout << "   sample: " << job_checked << " of " << (sample_from > 0 ? "about " : "") << job_total
+			          << " stacks, spread over the job" << std::endl;
+		}
 
 		// Gather serially: STAR parsing and the checks that need no pixels
 		std::vector<StackTask> tasks(names.size());
