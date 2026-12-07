@@ -569,6 +569,34 @@ def test_converting_a_project_keeps_every_particle(relion_bin, project):
     assert "already virtual" in convert(relion_bin, project, "--convert")
 
 
+def test_dry_run_on_a_sample_of_the_stacks(relion_bin, project):
+    extract_job(relion_bin, project, "job010", ["--coord_list", "coords.star", "--extract_size", "56",
+                "--norm", "--bg_radius", "20"])
+    extract_job(relion_bin, project, "job011", ["--coord_list", "coords.star", "--extract_size", "56",
+                "--norm", "--bg_radius", "20"])
+    # One job lists its particles in particles.star only
+    for p in (project / "Extract/job011").rglob("*_extract.star"):
+        p.unlink()
+    before = {p: p.read_bytes() for j in ("job010", "job011") for p in stack_files(project, j)}
+    assert len(before) == 4
+
+    out = convert(relion_bin, project, "--sample", "1")
+    assert out.count("sample: 1 of about 2 stacks") == 1, out   # *_extract.star: only the sample's read
+    assert out.count("sample: 1 of 2 stacks") == 1, out         # particles.star
+    assert out.count("stacks 1 (") == 2, out
+    assert "Total for the sample" in out and "Estimated for every stack (2 of 4 checked)" in out, out
+    assert {p: p.read_bytes() for p in before} == before        # a dry run writes nothing
+
+    # A sample at least as large as the job checks every stack
+    out = convert(relion_bin, project, "--sample", "5")
+    assert out.count("stacks 2 (") == 2 and "(4 of 4 checked)" in out, out
+
+    # Only for a dry run
+    r = run(relion_bin, project, ["relion_stacks_to_virtual", "--sample", "1", "--convert"])
+    assert r.returncode != 0 and "--sample is for a dry run" in r.stdout + r.stderr
+    assert {p: p.read_bytes() for p in before} == before
+
+
 def test_converter_keeps_stacks_it_cannot_reproduce(relion_bin, project):
     extract_job(relion_bin, project, "job012", ["--coord_list", "coords.star", "--extract_size", "64",
                 "--norm", "--bg_radius", "20"])

@@ -366,6 +366,7 @@ often over a terabyte per project. `relion_stacks_to_virtual` reclaims that:
 
     relion_stacks_to_virtual --project /path/to/project --j 16            # dry run: verify, report
     relion_stacks_to_virtual --project /path/to/project --j 16 --convert  # replace verified stacks
+    relion_stacks_to_virtual --project /path/to/project --j 16 --sample 20  # quick dry run: 20 stacks per job
 
 - **Same names.** Each stack is replaced, under its own `.mrcs` name, by a
   descriptor; the reader recognises a descriptor by its first line
@@ -412,6 +413,15 @@ often over a terabyte per project. `relion_stacks_to_virtual` reclaims that:
 - **Left alone:** dust-removed, phase-flipped, CTF-premultiplied and 3D
   extractions; jobs without a `note.txt`; stacks whose micrograph is gone.
 - **Verification does not fill the cache**: it computes particles directly.
+- **Sampled dry runs.** A full dry run reads every stack and recomputes every
+  particle, as long as the conversion itself. `--sample N` checks N stacks of
+  each job, spread evenly over its (sorted) micrographs, and reads only their
+  `*_extract.star` files; the report gives the sample's totals and an estimate
+  for every stack, scaled by the job's number of stacks (estimated from the
+  `*_extract.star` files, when only some were read). The stacks outside the
+  sample are not checked: the conversion checks each one regardless.
+  `--sample` cannot be combined with `--convert` (or `--max_stacks`, which
+  takes the first N stacks instead).
 
 On the tutorial's three Extract jobs (13,655 particles, written by a 5.0 beta):
 628.5 MB of stacks became 417 KB of descriptors; a downstream Select set read

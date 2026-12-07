@@ -33,8 +33,16 @@ struct Options {
 	bool rebuild_unreadable;   ///< replace stacks that cannot be read by unverified descriptors
 	bool convert;              ///< false: dry run, nothing is written
 	int  threads;
+	int  sample;               ///< dry run: stacks checked per Extract job (0: all); ignored when converting
 	Options() : particles(true), movie_averages(true), accept_float16_fix(false), rebuild_unreadable(false),
-	            convert(false), threads(8) {}
+	            convert(false), threads(8), sample(0) {}
+};
+
+/// Running on a Slurm queue instead of in the background on this computer
+struct Queue {
+	std::string partition;     ///< empty: the cluster's default
+	std::string time;          ///< --time; empty: the queue's default
+	std::string args;          ///< more sbatch options, as typed (e.g. --account=lab)
 };
 
 /// The commands, in the order they must run, each a single shell word list
@@ -47,6 +55,18 @@ std::string script(const Options& opt, const std::string& project = ".");
 
 /// Where the GUI keeps a run's log: <project>/virtualization_<time>_<dryrun|convert>.log
 std::string logPath(const std::string& project, bool convert);
+
+/// A Slurm batch script (RELION's own, slurm_script.h: one task with opt.threads
+/// cores, memory "auto", RELION_SLURM_PREAMBLE) running script(), its output
+/// and errors going to `log`. False, with a message, if the queue cannot hold it.
+bool slurmScript(const Options& opt, const std::string& project, const std::string& log, const Queue& q,
+                 std::string& text, std::string& error_message);
+
+/// The script's file beside its log: <log without .log>.sh
+std::string slurmScriptPath(const std::string& log);
+
+/// Slurm's job id in sbatch's answer ("Submitted batch job 123"), or "".
+std::string submittedJobId(const std::string& sbatch_output);
 
 } // namespace relion_virtualize
 

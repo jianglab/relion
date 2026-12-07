@@ -200,9 +200,16 @@ file), as a dry run or, after a confirmation, converting. The work is a
 separate background process (its own session) logging to
 `virtualization_<time>_<dryrun|convert>.log` in the project, so the GUI stays
 responsive and closing the window or the GUI does not stop it; the window
-shows the log live, and the equivalent command line for running on a cluster
-node instead. Command construction: `src/virtualize_project.{h,cpp}`
-(unit-tested); window: `src/gui_virtualize.cpp`.
+shows the log live, and the equivalent command line. **Dry run: check only N
+stacks per Extract job** passes `--sample N` to `relion_stacks_to_virtual` (dry
+runs only). **Submit to Slurm** (queue, time limit, more sbatch options) sends
+the same commands to Slurm instead, with RELION's own Slurm script
+(`src/slurm_script.h`: one task with the given threads, memory from the queue's
+nodes, `RELION_SLURM_PREAMBLE`), written beside the log as
+`virtualization_<time>_<dryrun|convert>.sh`; the window follows the log, and
+asks `squeue` now and then so that a job that ends without finishing
+(cancelled, out of time) is reported. Command and script construction:
+`src/virtualize_project.{h,cpp}` (unit-tested); window: `src/gui_virtualize.cpp`.
 
 ## Next
 
