@@ -40,6 +40,7 @@
 #include <src/virtual_particles.h>
 #include <src/pipeline_jobs.h>
 #include <src/float16.h>
+#include <src/euler.h>
 
 #include <dirent.h>
 #include <sys/stat.h>
@@ -230,9 +231,22 @@ struct StackTask {
 	std::vector<std::pair<long, long> > centres;   // in stack order, rounded coordinates
 	std::vector<std::pair<long, long> > truncated; // the same, truncated (upstream relion_preprocess)
 	std::vector<double> psi;                        // helical: per segment, in stack order
+	std::vector<std::pair<double, double> > coords; // the coordinates as recorded, in stack order
+	std::vector<int> tube;                          // rlnHelicalTubeID, in stack order (-1: none)
 	double helical_radius = -1.;
 	std::string skip;                               // non-empty: why it is left alone
 	bool unreadable = false;                        // the stack file itself cannot be read
+};
+
+/// How one particle of a stack compares with its virtual particle.
+struct ParticleCheck {
+	long differing = 0;      ///< pixels that differ (pre-5.0 float16 doubled pixels not counted)
+	double max_diff = 0;
+	// Stack = a * virtual + b, fitted over the particle's pixels (differing particles only):
+	// a and b away from 1 and 0 with a small rms mean the two were normalised differently
+	double a = 1., b = 0., rms = 0.;
+	long mask_edge = -1;     ///< helical: pixels on the edge of the background mask (-1: not helical)
+	int off_edge = -1;       ///< the box reaches over the micrograph's edge (1), does not (0), unknown (-1)
 };
 
 struct StackResult {
@@ -248,6 +262,8 @@ struct StackResult {
 	double max_diff = 0;
 	double angpix = 0;       ///< pixel size in the stack's header (when it could be read)
 	bool replaced = false;
+	std::vector<ParticleCheck> particles;   ///< DIFFERENT stacks: each particle, at the centres reported
+	bool particles_truncated = false;       ///< ... which are the truncated ones
 };
 
 /// First informative line of an error message (REPORT_ERROR texts may start with a bare "ERROR:")
@@ -277,6 +293,32 @@ inline bool isDoubledPixel(RFLOAT stack_value, RFLOAT virtual_value)
 	return std::frexp(std::fabs(virtual_value), &e) == 0.5;
 }
 
+/* Pixels of an nx x ny helical segment whose place in the background mask of
+ * normalise() hinges on rounding. The background is every pixel farther than
+ * radius from the tube axis (oriented by psi); a pixel at a distance within
+ * 1e-4 of the radius goes either way, depending on the last bits of psi (the
+ * STAR file keeps five or six decimals, relion_preprocess held it at full
+ * precision) and on how the distance was computed (fused multiply-add or not).
+ * The tolerance covers a psi off by 5e-6 degrees across a 128 pixel box. When the
+ * particles are downscaled, relion_preprocess's tube radius is 0 (int / int):
+ * the background is every pixel off the axis, and the pixels on it are the
+ * ones that go either way whenever the axis passes through pixel centres. */
+long maskEdgePixels(long nx, long ny, double radius, double psi)
+{
+	Matrix2D<RFLOAT> A;
+	Euler_angles2matrix(0., 0., psi, A, false);
+	A = A.transpose();
+	const double a10 = MAT_ELEM(A, 1, 0), a11 = MAT_ELEM(A, 1, 1);
+	long n = 0;
+	for (long i = FIRST_XMIPP_INDEX(ny); i <= LAST_XMIPP_INDEX(ny); i++)
+		for (long j = FIRST_XMIPP_INDEX(nx); j <= LAST_XMIPP_INDEX(nx); j++)
+		{
+			if (i == 0 && j == 0) continue;   // on the axis however it is computed
+			if (std::fabs(std::fabs(a10 * j + a11 * i) - radius) <= 1e-4) n++;
+		}
+	return n;
+}
+
 class StacksToVirtual {
 public:
 	void read(int argc, char** argv)
@@ -291,6 +333,7 @@ public:
 		nr_threads = textToInteger(parser.getOption("--j", "Number of threads", "1"));
 		sample = textToInteger(parser.getOption("--sample", "Dry run only: check this many stacks per job, spread evenly over its micrographs, and estimate the savings of the whole job from them (0: check every stack)", "0"));
 		max_stacks = textToInteger(parser.getOption("--max_stacks", "Consider at most this many stacks per job, the first ones (for a trial run; -1: all)", "-1"));
+		fn_report = parser.getOption("--particle_report", "Write a tab-separated line for every particle of every stack that is not reproduced (relative paths: from where this program is started)", "");
 		verb = textToInteger(parser.getOption("--verb", "Verbosity", "1"));
 		if (parser.checkForErrors())
 			REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
@@ -302,6 +345,14 @@ public:
 
 	void run()
 	{
+		if (!fn_report.empty())
+		{
+			// Before entering the project: the name is relative to where we were started
+			report.open(fn_report.c_str());
+			if (!report) REPORT_ERROR("Cannot write the particle report " + fn_report);
+			report << "job\tstack\tparticle\tcentres\tcoord_x\tcoord_y\ttube\tpsi\tmask_edge_pixels\toff_mic_edge"
+			       << "\tdiffering_pixels\tmax_diff\tfit_a\tfit_b\tfit_rms\n";
+		}
 		if (chdir(fn_project.c_str()) != 0)
 			REPORT_ERROR("Cannot enter project directory " + fn_project);
 
@@ -456,7 +507,8 @@ private:
 	}
 
 	IOParser parser;
-	std::string fn_project, jobs_arg;
+	std::string fn_project, jobs_arg, fn_report;
+	std::ofstream report;   // --particle_report
 	bool do_convert, accept_fix, rebuild_unreadable;
 	int nr_threads, sample, max_stacks, verb;
 	long job_checked = 0, job_total = 0;   // --sample: stacks of the current job checked, and in all
@@ -596,6 +648,10 @@ private:
 		long n_ident = 0, n_fix = 0, n_diff = 0, n_skip = 0, n_part = 0, n_trunc = 0, n_trunc_part = 0;
 		long n_unread = 0, n_rebuilt = 0;
 		std::map<std::string, long> skip_reasons;
+		struct {
+			long particles = 0, differing = 0, mask_diff = 0, mask_same = 0, edge_diff = 0, edge_same = 0;
+			bool helical = false, mic_known = false;
+		} pc;   // the particles of the stacks not reproduced
 		std::ofstream log;
 		if (do_convert) log.open((job + "/virtual_conversion.log").c_str(), std::ios::app);
 		for (size_t i = 0; i < results.size(); i++)
@@ -626,6 +682,29 @@ private:
 				std::cout << "     " << tasks[i].stack << ": " << r.detail << std::endl;
 			if (log.is_open())
 				log << tasks[i].stack << "\t" << (r.replaced ? "replaced" : "kept") << "\t" << r.detail << "\n";
+
+			// The particles of the stacks not reproduced
+			for (size_t k = 0; k < r.particles.size(); k++)
+			{
+				const ParticleCheck& p = r.particles[k];
+				const bool differs = p.differing > 0;
+				pc.particles++;
+				if (differs) pc.differing++;
+				if (p.mask_edge >= 0) pc.helical = true;
+				if (p.mask_edge > 0) (differs ? pc.mask_diff : pc.mask_same)++;
+				if (p.off_edge >= 0) pc.mic_known = true;
+				if (p.off_edge == 1) (differs ? pc.edge_diff : pc.edge_same)++;
+				if (!report.is_open()) continue;
+				report << job << "\t" << tasks[i].stack << "\t" << k + 1 << "\t"
+				       << (r.particles_truncated ? "truncated" : "rounded") << "\t"
+				       << std::setprecision(10) << tasks[i].coords[k].first << "\t" << tasks[i].coords[k].second << "\t"
+				       << tasks[i].tube[k] << "\t";
+				if (!tasks[i].psi.empty()) report << tasks[i].psi[k];
+				report << "\t" << p.mask_edge << "\t" << p.off_edge << "\t" << p.differing << "\t"
+				       << std::setprecision(6) << p.max_diff << "\t";
+				if (differs) report << std::setprecision(9) << p.a << "\t" << p.b << "\t" << p.rms << "\n";
+				else report << "\t\t\n";
+			}
 		}
 
 		std::cout << "   stacks " << results.size() << " (" << n_part << " particles): "
@@ -637,6 +716,21 @@ private:
 		if (n_rebuilt) std::cout << ", " << n_rebuilt << " unreadable, rebuilt unverified";
 		if (n_skip) std::cout << ", " << n_skip << " skipped";
 		std::cout << std::endl;
+		if (pc.particles > 0)
+		{
+			const long same = pc.particles - pc.differing;
+			std::cout << "     in the stacks not reproduced, " << pc.differing << " of " << pc.particles
+			          << " particles differ" << std::endl;
+			if (pc.helical)
+				std::cout << "       with pixels on the edge of the helical background mask: " << pc.mask_diff
+				          << " of the " << pc.differing << " that differ, " << pc.mask_same << " of the " << same
+				          << " that match" << std::endl;
+			if (pc.mic_known)
+				std::cout << "       boxes over the micrograph's edge: " << pc.edge_diff << " of the " << pc.differing
+				          << " that differ, " << pc.edge_same << " of the " << same << " that match" << std::endl;
+			if (report.is_open())
+				std::cout << "       each particle: " << fn_report << std::endl;
+		}
 		if (n_unread) unreadable_jobs.push_back(std::make_pair(job, n_unread));
 		n_rebuilt_total += n_rebuilt;
 		if (n_trunc)
@@ -657,8 +751,10 @@ private:
 		long idx;
 		long x, y;          // centre the window was cut around: the rounded coordinate (this relion_preprocess)
 		long tx, ty;        // ... and the truncated one (upstream relion_preprocess, e.g. RELION 3.1-5.0)
+		double fx, fy;      // the coordinate as recorded
 		double psi;
 		bool has_psi;
+		int tube;           // rlnHelicalTubeID, -1 if none
 		std::string mic;
 	};
 
@@ -680,6 +776,10 @@ private:
 			r.y = (long)std::floor(y + 0.5);
 			r.tx = (long)x;
 			r.ty = (long)y;
+			r.fx = x;
+			r.fy = y;
+			r.tube = -1;
+			md.getValue(EMDL_PARTICLE_HELICAL_TUBE_ID, r.tube);
 			r.psi = psi;
 			r.mic = mic;
 			by_stack[stack].push_back(r);
@@ -699,6 +799,8 @@ private:
 			if (rows[i].idx != (long)i + 1) { t.skip = "stack numbering is not 1..n"; return; }
 			t.centres.push_back(std::make_pair(rows[i].x, rows[i].y));
 			t.truncated.push_back(std::make_pair(rows[i].tx, rows[i].ty));
+			t.coords.push_back(std::make_pair(rows[i].fx, rows[i].fy));
+			t.tube.push_back(rows[i].tube);
 			if (recipe.helical) t.psi.push_back(rows[i].psi);
 		}
 		if (recipe.helical)
@@ -842,6 +944,58 @@ private:
 		}
 	}
 
+	/* A DIFFERENT stack: which of its particles differ, and what sets them
+	 * apart from those that match. Fills in r.particles (mask edge, micrograph
+	 * edge) and returns the summary for the stack's line. */
+	std::string particleSummary(const StackTask& t, const vparticles::Recipe& recipe, StackResult& r) const
+	{
+		// The micrograph's size, for boxes that reach over its edge
+		long mic_x = -1, mic_y = -1;
+		if (!recipe.rotated)
+		{
+			try
+			{
+				Image<RFLOAT> head;
+				head.read(t.mic, false);
+				mic_x = XSIZE(head());
+				mic_y = YSIZE(head());
+			}
+			catch (RelionError&) {}
+		}
+		const long box_x = recipe.extract_size;
+		const long box_y = (recipe.extract_size_y > 0) ? recipe.extract_size_y : recipe.extract_size;
+		const bool helical_mask = recipe.helical && recipe.normalise;
+		const std::vector<std::pair<long, long> >& centres = r.particles_truncated ? t.truncated : t.centres;
+
+		long n_diff = 0, mask_diff = 0, mask_same = 0, edge_diff = 0, edge_same = 0;
+		for (size_t k = 0; k < r.particles.size(); k++)
+		{
+			ParticleCheck& p = r.particles[k];
+			if (helical_mask)
+				p.mask_edge = maskEdgePixels(recipe.outputSize(), recipe.outputSizeY(), t.helical_radius, t.psi[k]);
+			if (mic_x > 0)
+			{
+				const long x0 = centres[k].first + FIRST_XMIPP_INDEX(box_x), y0 = centres[k].second + FIRST_XMIPP_INDEX(box_y);
+				p.off_edge = (x0 < 0 || y0 < 0 || x0 + box_x > mic_x || y0 + box_y > mic_y) ? 1 : 0;
+			}
+			const bool differs = p.differing > 0;
+			if (differs) n_diff++;
+			if (p.mask_edge > 0) (differs ? mask_diff : mask_same)++;
+			if (p.off_edge == 1) (differs ? edge_diff : edge_same)++;
+		}
+		const long n_same = (long)r.particles.size() - n_diff;
+		std::ostringstream s;
+		s << "; " << n_diff << " of " << r.particles.size() << " particles differ";
+		if (r.particles_truncated) s << " (at truncated centres)";
+		if (helical_mask)
+			s << "; with pixels on the edge of the helical background mask: " << mask_diff << " of those, "
+			  << mask_same << " of the " << n_same << " that match";
+		if (mic_x > 0)
+			s << "; boxes over the micrograph's edge: " << edge_diff << " of those, "
+			  << edge_same << " of the " << n_same << " that match";
+		return s.str();
+	}
+
 	void verifyAndConvert(const StackTask& t, const vparticles::Recipe& recipe_in, StackResult& r)
 	{
 		r.n = t.centres.size();
@@ -881,7 +1035,7 @@ private:
 
 			// Write a descriptor with these centres, compute its particles and
 			// compare them with the stack
-			struct Match { long differing = 0, doubled = 0; double max_diff = 0; };
+			struct Match { long differing = 0, doubled = 0; double max_diff = 0; std::vector<ParticleCheck> particles; };
 			auto verify = [&](const std::vector<std::pair<long, long> >& centres)
 			{
 				#pragma omp critical(stacks_to_virtual_write)
@@ -893,16 +1047,51 @@ private:
 					REPORT_ERROR("computed " + integerToString(virt.size()) + " particles for a stack of " +
 					             integerToString(t.centres.size()));
 				Match m;
+				m.particles.resize(virt.size());
 				for (size_t k = 0; k < virt.size(); k++)
+				{
+					ParticleCheck& p = m.particles[k];
 					for (size_t i = 0; i < slice; i++)
 					{
 						const RFLOAT s = DIRECT_MULTIDIM_ELEM(real(), k * slice + i);
 						const RFLOAT v = DIRECT_MULTIDIM_ELEM(virt[k], i);
 						if (s == v) continue;
 						if (recipe.float16 && isDoubledPixel(s, v)) { m.doubled++; continue; }
-						m.differing++;
-						m.max_diff = std::max(m.max_diff, (double)std::fabs(s - v));
+						p.differing++;
+						p.max_diff = std::max(p.max_diff, (double)std::fabs(s - v));
 					}
+					m.differing += p.differing;
+					m.max_diff = std::max(m.max_diff, p.max_diff);
+					if (p.differing == 0) continue;
+
+					// Stack = a * virtual + b, least squares over the particle (doubled pixels left out)
+					double n = 0, sv = 0, ss = 0;
+					for (size_t i = 0; i < slice; i++)
+					{
+						const double s = DIRECT_MULTIDIM_ELEM(real(), k * slice + i), v = DIRECT_MULTIDIM_ELEM(virt[k], i);
+						if (recipe.float16 && isDoubledPixel(s, v)) continue;
+						n++; sv += v; ss += s;
+					}
+					const double mv = sv / n, ms = ss / n;
+					double vv = 0, vs = 0;
+					for (size_t i = 0; i < slice; i++)
+					{
+						const double s = DIRECT_MULTIDIM_ELEM(real(), k * slice + i), v = DIRECT_MULTIDIM_ELEM(virt[k], i);
+						if (recipe.float16 && isDoubledPixel(s, v)) continue;
+						vv += (v - mv) * (v - mv); vs += (v - mv) * (s - ms);
+					}
+					p.a = (vv > 0) ? vs / vv : 1.;
+					p.b = ms - p.a * mv;
+					double rr = 0;
+					for (size_t i = 0; i < slice; i++)
+					{
+						const double s = DIRECT_MULTIDIM_ELEM(real(), k * slice + i), v = DIRECT_MULTIDIM_ELEM(virt[k], i);
+						if (recipe.float16 && isDoubledPixel(s, v)) continue;
+						const double e = s - (p.a * v + p.b);
+						rr += e * e;
+					}
+					p.rms = std::sqrt(rr / n);
+				}
 				return m;
 			};
 
@@ -928,6 +1117,11 @@ private:
 				d << at_rounded.differing << " pixels differ (max |diff| " << at_rounded.max_diff << ")";
 				if (tried_truncated)
 					d << "; at truncated centres " << m.differing << " (max |diff| " << m.max_diff << ")";
+				// Which particles: at whichever centres come closer
+				const bool use_trunc = tried_truncated && m.differing <= at_rounded.differing;
+				r.particles = (use_trunc ? m : at_rounded).particles;
+				r.particles_truncated = use_trunc;
+				d << particleSummary(t, recipe, r);
 			}
 			else if (m.doubled > 0)
 			{

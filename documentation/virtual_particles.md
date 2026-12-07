@@ -422,6 +422,29 @@ often over a terabyte per project. `relion_stacks_to_virtual` reclaims that:
   sample are not checked: the conversion checks each one regardless.
   `--sample` cannot be combined with `--convert` (or `--max_stacks`, which
   takes the first N stacks instead).
+- **Which particles differ.** Each DIFFERENT stack's line says how many of
+  its particles differ (at whichever centres, rounded or truncated, came
+  closer), and the job's report adds them up. Two things set particles apart
+  and are counted for those that differ and for those that match: a box that
+  reaches over the micrograph's edge, and, for normalised helical segments,
+  pixels on the edge of the helical background mask. `--particle_report
+  file.tsv` writes a line for every particle of every DIFFERENT stack: its
+  recorded coordinate, tube, psi, the two counts above, the differing pixels
+  and their largest difference, and, for a particle that differs, the fit
+  stack = a · virtual + b with its rms. A particle normalised differently
+  shows as a and b just off 1 and 0 with a small rms; one cut in a different
+  place as a large rms.
+
+  The helical background mask is why upstream helical jobs can fail
+  verification: `relion_preprocess` computes the tube radius with
+  `scale / extract_size` in integers, so in any downscaled extraction it is 0
+  and the background is every pixel off the tube axis. Where the axis passes
+  through pixel centres (a tube between whole-pixel endpoints at a slope such
+  as 1/3), whether those pixels are on it hinges on the last bits of psi.
+  `relion_preprocess` had psi at full precision; the `*_extract.star` keeps
+  five or six decimals, so background mean and stddev, and with them every
+  pixel of the segment, can change by about 1e-3, which float16 makes visible.
+  The test `test_particle_report_points_at_the_helical_mask_edge` shows it.
 
 On the tutorial's three Extract jobs (13,655 particles, written by a 5.0 beta):
 628.5 MB of stacks became 417 KB of descriptors; a downstream Select set read

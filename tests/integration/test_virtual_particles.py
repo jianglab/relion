@@ -776,6 +776,71 @@ def test_converting_helical_segments(relion_bin, filaments):
 
 
 # ---------------------------------------------------------------------------
+# --particle_report: which particles of the stacks not reproduced differ
+# ---------------------------------------------------------------------------
+
+def read_report(path):
+    lines = Path(path).read_text().splitlines()
+    head = lines[0].split("\t")
+    return [dict(zip(head, l.split("\t"))) for l in lines[1:]]
+
+
+def test_particle_report_names_the_particles_that_differ(relion_bin, project):
+    extract_job(relion_bin, project, "job012", ["--coord_list", "coords.star", "--extract_size", "64",
+                "--norm", "--bg_radius", "20"])
+    stacks = stack_files(project, "job012")
+    with open(stacks[0], "r+b") as f:     # one pixel of the first particle of mic001
+        f.seek(1024 + 4 * 1000)
+        f.write(np.float32(123.0).tobytes())
+
+    out = convert(relion_bin, project, "--particle_report", "report.tsv")
+    assert "1 DIFFERENT" in out, out
+    assert "1 of 6 particles differ" in out, out
+    assert "boxes over the micrograph's edge: 0 of those, 3 of the 5 that match" in out, out
+    rows = read_report(project / "report.tsv")
+    assert len(rows) == 6                 # every particle of the one stack not reproduced
+    assert all(r["stack"].endswith("mic001.mrcs") and r["job"] == "Extract/job012" for r in rows)
+    differ = [r for r in rows if int(r["differing_pixels"]) > 0]
+    assert [r["particle"] for r in differ] == ["1"] and differ[0]["differing_pixels"] == "1", rows
+    assert float(differ[0]["fit_rms"]) > 0
+    # mic001's particles at (8, 9), (NX - 4, 150) and (180, NY - 6.2) hang over its edge
+    assert [r["off_mic_edge"] for r in rows] == ["0", "0", "1", "1", "1", "0"]
+    assert all(r["mask_edge_pixels"] == "-1" for r in rows)   # not helical
+
+
+def test_particle_report_points_at_the_helical_mask_edge(relion_bin, filaments):
+    """Downscaled, relion_preprocess's helical tube radius is 0 (int / int): the
+    background is every pixel off the axis. Where the axis passes through
+    pixel centres (tubes at rational slopes), whether those pixels are on it
+    hinges on the last bits of psi, which the STAR file rounds. Those
+    segments, and only those, may fail verification: the slope 1/3 tube's
+    (psi -18.43494882...) do; the -1 tube's (psi 45, exact in any format)
+    do not; the steep tube has no pixel centres on its axis."""
+    project = filaments
+    tubes = {
+        "mic001": [((40, 40), (340, 140)), ((60, 250), (260, 50))],    # slopes 1/3 and -1
+        "mic002": [((30, 100), (330, 250)), ((180, 20), (187, 283))],  # 1/2, and steep
+    }
+    for name, ts in tubes.items():
+        write_loop(project / "Coords" / f"{name}_tubes.star",
+                   [("", ["CoordinateX", "CoordinateY"], [p for t in ts for p in t])])
+    extract_job(relion_bin, project, "job021", HELICAL + ["--extract_size", "64", "--scale", "48", "--norm",
+                "--bg_radius", "14", "--invert_contrast", "--float16"])
+
+    out = convert(relion_bin, project, "--particle_report", "report.tsv")
+    rows = read_report(project / "report.tsv")
+    assert all(int(r["mask_edge_pixels"]) >= 0 and r["tube"] != "-1" and r["psi"] for r in rows), rows
+    differ = [r for r in rows if int(r["differing_pixels"]) > 0]
+    assert differ, out
+    assert all(int(r["mask_edge_pixels"]) > 0 for r in differ), (out, differ)
+    # differing only through normalisation: stack = a * virtual + b, a near 1, b near 0
+    assert all(abs(float(r["fit_a"]) - 1) < 0.01 and abs(float(r["fit_b"])) < 0.01 for r in differ), differ
+    assert {r["tube"] for r in differ if r["stack"].endswith("mic001.mrcs")} == {"1"}, differ
+    assert all(int(r["differing_pixels"]) == 0 for r in rows if r["mask_edge_pixels"] == "0"), rows
+    assert "with pixels on the edge of the helical background mask: " in out, out
+
+
+# ---------------------------------------------------------------------------
 # Rectangular and rotated boxes
 # ---------------------------------------------------------------------------
 
