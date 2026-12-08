@@ -569,6 +569,44 @@ def test_converting_a_project_keeps_every_particle(relion_bin, project):
     assert "already virtual" in convert(relion_bin, project, "--convert")
 
 
+def test_converter_skips_linked_and_unwritable_jobs(relion_bin, project):
+    options = ["--coord_list", "coords.star", "--extract_size", "56", "--norm", "--bg_radius", "20"]
+    extract_job(relion_bin, project, "job010", options)
+    # Another user's job, linked into this project
+    extract_job(relion_bin, project, "job020", options)
+    elsewhere = project / "elsewhere_job020"
+    (project / "Extract/job020").rename(elsewhere)
+    (project / "Extract/job020").symlink_to(elsewhere.resolve())
+    linked = {p: p.read_bytes() for p in elsewhere.rglob("*.mrcs")}
+    assert linked
+
+    out = convert(relion_bin, project, "--convert")
+    assert "symbolic link" in out and "--follow_links" in out, out
+    assert {p: p.read_bytes() for p in linked} == linked
+    assert all(is_descriptor(p) for p in stack_files(project, "job010"))
+
+    out = convert(relion_bin, project, "--convert", "--follow_links")
+    assert all(is_descriptor(p) for p in linked), out
+
+    # A folder we may not write to: its stacks are kept, the run goes on
+    # (root may write anywhere, so this part needs an ordinary user)
+    if os.geteuid() == 0:
+        return
+    extract_job(relion_bin, project, "job030", options)
+    stacks = stack_files(project, "job030")
+    kept = {p: p.read_bytes() for p in stacks}
+    folders = {p.parent for p in stacks}
+    for d in folders:
+        d.chmod(0o555)
+    try:
+        out = convert(relion_bin, project, "--convert", "--job", "Extract/job030")
+    finally:
+        for d in folders:
+            d.chmod(0o755)
+    assert "no permission to write" in out, out
+    assert {p: p.read_bytes() for p in kept} == kept
+
+
 def test_dry_run_on_a_sample_of_the_stacks(relion_bin, project):
     extract_job(relion_bin, project, "job010", ["--coord_list", "coords.star", "--extract_size", "56",
                 "--norm", "--bg_radius", "20"])

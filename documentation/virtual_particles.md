@@ -419,6 +419,11 @@ often over a terabyte per project. `relion_stacks_to_virtual` reclaims that:
   kept.
 - **Left alone:** dust-removed, phase-flipped, CTF-premultiplied and 3D
   extractions; jobs without a `note.txt`; stacks whose micrograph is gone.
+- **Linked jobs.** An Extract job whose directory is a symbolic link (often
+  another user's job linked into this project) is skipped and left as it is,
+  in a dry run too. `--follow_links` converts such jobs as well, e.g. your own
+  jobs moved to another disk and linked back. When converting, a stack in a
+  folder this user may not write to is skipped and kept.
 - **Verification does not fill the cache**: it computes particles directly.
 - **Sampled dry runs.** A full dry run reads every stack and recomputes every
   particle, as long as the conversion itself. `--sample N` checks N stacks of

@@ -55,6 +55,7 @@
 #include <omp.h>
 
 #include <algorithm>
+#include <exception>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -80,6 +81,31 @@ long long fileSize(const std::string& path)
 {
 	struct stat st;
 	return (stat(path.c_str(), &st) == 0) ? (long long)st.st_size : -1;
+}
+
+/// Where path points if it is a symbolic link, else ""
+std::string linkTarget(const std::string& path)
+{
+	struct stat st;
+	if (lstat(path.c_str(), &st) != 0 || !S_ISLNK(st.st_mode)) return "";
+	std::vector<char> buf(4096);
+	const ssize_t n = readlink(path.c_str(), buf.data(), buf.size() - 1);
+	return (n > 0) ? std::string(buf.data(), n) : std::string("?");
+}
+
+/* vparticles::writeDescriptor, one thread at a time. An exception must not leave
+ * an OpenMP critical section (the program is terminated): it is caught inside
+ * and thrown again outside, where the caller's handler skips the stack. */
+void writeDescriptorSerially(const std::string& fn, const std::string& mic, const vparticles::Recipe& recipe,
+                             const std::vector<std::pair<long, long> >& centres, const std::vector<double>& psi)
+{
+	std::exception_ptr failed;
+	#pragma omp critical(stacks_to_virtual_write)
+	{
+		try { vparticles::writeDescriptor(fn, mic, recipe, centres, psi); }
+		catch (...) { failed = std::current_exception(); }
+	}
+	if (failed) std::rethrow_exception(failed);
 }
 
 /// Every file named *_extract.star below dir (Extract writes one per micrograph).
@@ -344,6 +370,7 @@ public:
 		rebuild_unreadable = parser.checkOption("--rebuild_unreadable", "Also replace stacks that cannot be read (I/O errors, damaged files) by descriptors computed from their micrographs. These cannot be verified against the stack; without this option they are reported and kept");
 		nr_threads = textToInteger(parser.getOption("--j", "Number of threads", "1"));
 		sample = textToInteger(parser.getOption("--sample", "Dry run only: check this many stacks per job, spread evenly over its micrographs, and estimate the savings of the whole job from them (0: check every stack)", "0"));
+		follow_links = parser.checkOption("--follow_links", "Also convert Extract jobs whose directory is a symbolic link (by default these, often another user's jobs linked into this project, are skipped and left as they are)");
 		max_stacks = textToInteger(parser.getOption("--max_stacks", "Consider at most this many stacks per job, the first ones (for a trial run; -1: all)", "-1"));
 		fn_report = parser.getOption("--particle_report", "Write a tab-separated line for every particle of every stack that is not reproduced (relative paths: from where this program is started)", "");
 		verb = textToInteger(parser.getOption("--verb", "Verbosity", "1"));
@@ -423,7 +450,16 @@ public:
 			job_checked = job_total = 0;
 			try
 			{
-				skipped = processJob(job, before, after);
+				const std::string link = linkTarget(job);
+				if (!link.empty() && !follow_links)
+				{
+					// Often another user's job linked into this project: not ours to rewrite
+					skipped = "a symbolic link (to " + link + "), so perhaps not this project's own job;"
+					          " --follow_links converts it too";
+					std::cout << std::endl << " " << job << "/" << std::endl << "   skipped: " << skipped << std::endl;
+				}
+				else
+					skipped = processJob(job, before, after);
 			}
 			catch (RelionError& e)
 			{
@@ -521,7 +557,7 @@ private:
 	IOParser parser;
 	std::string fn_project, jobs_arg, fn_report;
 	std::ofstream report;   // --particle_report
-	bool do_convert, accept_fix, rebuild_unreadable;
+	bool do_convert, accept_fix, rebuild_unreadable, follow_links;
 	int nr_threads, sample, max_stacks, verb;
 	long job_checked = 0, job_total = 0;   // --sample: stacks of the current job checked, and in all
 
@@ -874,6 +910,13 @@ private:
 		}
 
 		if (!exists(t.stack)) { t.skip = "stack file missing"; return; }
+		if (do_convert)
+		{
+			// The descriptor is written beside the stack and renamed over it
+			const size_t slash = t.stack.rfind('/');
+			const std::string dir = (slash == std::string::npos) ? "." : t.stack.substr(0, slash);
+			if (access(dir.c_str(), W_OK) != 0) { t.skip = "no permission to write in the stack's folder"; return; }
+		}
 		Image<RFLOAT> head;
 		try
 		{
@@ -916,8 +959,7 @@ private:
 		const std::string tmp = tmpNameFor(t.stack) + ".psi";
 		try
 		{
-			#pragma omp critical(stacks_to_virtual_write)
-			vparticles::writeDescriptor(tmp, t.mic, recipe, centres, psi);
+			writeDescriptorSerially(tmp, t.mic, recipe, centres, psi);
 			vparticles::computeParticles(tmp, out);
 			vparticles::forget(tmp);
 		}
@@ -1116,8 +1158,7 @@ private:
 			const std::string tmp = tmpNameFor(t.stack);
 			try
 			{
-				#pragma omp critical(stacks_to_virtual_write)
-				vparticles::writeDescriptor(tmp, t.mic, recipe, *centres, psi);
+				writeDescriptorSerially(tmp, t.mic, recipe, *centres, psi);
 				// The micrograph must give every particle, at the recipe's size
 				std::vector<MultidimArray<RFLOAT> > virt;
 				vparticles::computeParticles(tmp, virt);
@@ -1249,8 +1290,7 @@ private:
 			struct Match { long differing = 0, doubled = 0; double max_diff = 0; std::vector<ParticleCheck> particles; };
 			auto verify = [&](const std::vector<std::pair<long, long> >& centres, const std::vector<double>& psi)
 			{
-				#pragma omp critical(stacks_to_virtual_write)
-				vparticles::writeDescriptor(tmp, t.mic, recipe, centres, psi);
+				writeDescriptorSerially(tmp, t.mic, recipe, centres, psi);
 				std::vector<MultidimArray<RFLOAT> > virt;
 				vparticles::computeParticles(tmp, virt);
 				vparticles::forget(tmp);
@@ -1363,8 +1403,7 @@ private:
 			// last attempt was another
 			if (tried_slopes || (tried_truncated && centres != &t.truncated))
 			{
-				#pragma omp critical(stacks_to_virtual_write)
-				vparticles::writeDescriptor(tmp, t.mic, recipe, *centres, psi);
+				writeDescriptorSerially(tmp, t.mic, recipe, *centres, psi);
 			}
 			r.truncated = (centres == &t.truncated) && m.differing == 0;
 			r.doubled = m.doubled;
