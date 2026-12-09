@@ -32,6 +32,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cstring>
+#include <ctime>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -63,9 +67,20 @@ bool endsWith(const std::string& s, const std::string& t)
 	return s.size() >= t.size() && s.compare(s.size() - t.size(), t.size(), t) == 0;
 }
 
+/// x.mrc.tmp.<pid>: what vmovies::writeDescriptor writes before renaming it over x.mrc
+bool isDescriptorTemp(const std::string& name)
+{
+	const size_t at = name.rfind(".mrc.tmp.");
+	if (at == std::string::npos || at + 9 >= name.size()) return false;
+	for (size_t i = at + 9; i < name.size(); i++)
+		if (!isdigit((unsigned char)name[i])) return false;
+	return true;
+}
+
 /// The micrographs below a MotionCorr job: every x.mrc with an x.star record
 /// next to it (power spectra, non-dose-weighted and odd/even sums excluded).
-void findMicrographs(const std::string& dir, std::vector<std::string>& out, int depth = 0)
+/// Descriptor temporaries met on the way go to `temps`.
+void findMicrographs(const std::string& dir, std::vector<std::string>& out, std::vector<std::string>& temps, int depth = 0)
 {
 	if (depth > 8) return;
 	DIR* d = opendir(dir.c_str());
@@ -78,7 +93,8 @@ void findMicrographs(const std::string& dir, std::vector<std::string>& out, int 
 		const std::string full = dir + "/" + name;
 		struct stat st;
 		if (lstat(full.c_str(), &st) != 0) continue;
-		if (S_ISDIR(st.st_mode)) { findMicrographs(full, out, depth + 1); continue; }
+		if (S_ISDIR(st.st_mode)) { findMicrographs(full, out, temps, depth + 1); continue; }
+		if (S_ISREG(st.st_mode) && isDescriptorTemp(name)) { temps.push_back(full); continue; }
 		if (!S_ISREG(st.st_mode) || !endsWith(name, ".mrc")) continue;
 		if (endsWith(name, "_PS.mrc") || endsWith(name, "_noDW.mrc") ||
 		    endsWith(name, "_ODD.mrc") || endsWith(name, "_EVN.mrc")) continue;
@@ -164,16 +180,60 @@ private:
 	bool do_convert;
 	int nr_threads, max_mics, verb;
 
+	/* A conversion interrupted while writing a descriptor (Slurm time limit,
+	 * scancel) leaves x.mrc.tmp.<pid> beside the micrograph x.mrc, which it
+	 * still holds. The writer renames it within milliseconds, so one older than
+	 * a few minutes has none left: it goes (with --convert). Younger ones may
+	 * be another conversion's, writing now, and are left alone. */
+	void removeLeftovers(const std::vector<std::string>& mics, const std::vector<std::string>& temps, std::ofstream& log)
+	{
+		const time_t min_age = 300;
+		const time_t now = time(NULL);
+		int n_old = 0, n_removed = 0, n_recent = 0;
+		long long bytes = 0;
+		for (size_t i = 0; i < temps.size(); i++)
+		{
+			const std::string& t = temps[i];
+			const std::string mic = t.substr(0, t.rfind(".tmp."));
+			if (!std::binary_search(mics.begin(), mics.end(), mic)) continue;   // not beside one of the job's micrographs
+			struct stat st;
+			if (stat(t.c_str(), &st) != 0) continue;
+			if (now - st.st_mtime < min_age) { n_recent++; continue; }
+			n_old++;
+			if (!do_convert) continue;
+			if (unlink(t.c_str()) == 0)
+			{
+				n_removed++;
+				bytes += st.st_size;
+				log << t << " removed (left by an interrupted conversion)" << std::endl;
+			}
+			else if (verb > 0)
+				std::cout << "     cannot remove " << t << ": " << strerror(errno) << std::endl;
+		}
+		if (n_old)
+		{
+			if (do_convert)
+				std::cout << "   removed " << n_removed << " of " << n_old << " temporary file(s) left by an interrupted conversion ("
+				          << humanBytes(bytes) << ")" << std::endl;
+			else
+				std::cout << "   " << n_old << " temporary file(s) left by an interrupted conversion (--convert removes them)" << std::endl;
+		}
+		if (n_recent)
+			std::cout << "   " << n_recent << " recent temporary file(s) kept: another conversion may be writing them" << std::endl;
+	}
+
 	void processJob(const std::string& job, long long& total_before, long long& total_after, long long& total_legacy)
 	{
 		std::cout << std::endl << " " << job << "/" << std::endl;
-		std::vector<std::string> mics;
-		findMicrographs(job, mics);
+		std::vector<std::string> mics, temps;
+		findMicrographs(job, mics, temps);
 		std::sort(mics.begin(), mics.end());
-		if (max_mics >= 0 && (int)mics.size() > max_mics) mics.resize(max_mics);
 
 		std::ofstream log;
 		if (do_convert) log.open((job + "/virtual_conversion.log").c_str(), std::ios::app);
+
+		removeLeftovers(mics, temps, log);
+		if (max_mics >= 0 && (int)mics.size() > max_mics) mics.resize(max_mics);
 
 		int n_same = 0, n_legacy = 0, n_virtual = 0, n_diff = 0, n_error = 0;
 		long long before = 0, after = 0, legacy_bytes = 0;

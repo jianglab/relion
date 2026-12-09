@@ -21,6 +21,7 @@ dose weighting and the bad-pixel fill are all exercised.
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 import numpy as np
@@ -403,6 +404,29 @@ class TestMovieAveragesToVirtual:
 
         again = _run(relion_bin, d, ["relion_movie_averages_to_virtual", "--project", ".", "--job", "MC", "--j", "2", "--convert"], env)
         assert f"{len(names)} already virtual" in again.stdout, again.stdout
+
+        # What an interrupted conversion leaves: a descriptor written aside and
+        # never renamed. An old one goes; a recent one (perhaps another run's,
+        # being written) and one beside no micrograph of the job stay.
+        hour_ago = time.time() - 3600
+        stale = Path(str(mics[0]) + ".tmp.4242")
+        recent = Path(str(mics[1]) + ".tmp.4343")
+        stray = mics[0].parent / "not_a_micrograph.mrc.tmp.4444"
+        for f in (stale, recent, stray):
+            f.write_bytes(MAGIC + b"half written")
+        os.utime(stale, (hour_ago, hour_ago))
+        os.utime(stray, (hour_ago, hour_ago))
+
+        dry = _run(relion_bin, d, ["relion_movie_averages_to_virtual", "--project", ".", "--job", "MC"], env)
+        assert "1 temporary file(s) left by an interrupted conversion (--convert removes them)" in dry.stdout, dry.stdout
+        assert "1 recent temporary file(s) kept" in dry.stdout, dry.stdout
+        assert stale.exists() and recent.exists() and stray.exists()
+
+        tidy = _run(relion_bin, d, ["relion_movie_averages_to_virtual", "--project", ".", "--job", "MC", "--convert"], env)
+        assert "removed 1 of 1 temporary file(s) left by an interrupted conversion" in tidy.stdout, tidy.stdout
+        assert not stale.exists() and recent.exists() and stray.exists()
+        assert f"{len(names)} already virtual" in tidy.stdout, tidy.stdout
+        assert f"{stale.relative_to(d)} removed" in (d / "MC/virtual_conversion.log").read_text()
 
     def test_legacy_micrographs_are_kept(self, test_data_dir, relion_bin):
         d = test_data_dir
