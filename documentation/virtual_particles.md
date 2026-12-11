@@ -486,6 +486,19 @@ often over a terabyte per project. `relion_stacks_to_virtual` reclaims that:
   float16) the slope angle accounted for every one of the 80 tubes whose
   segments failed, and for none of the 292 that matched.
 
+  A tube can also be traced from its other end. psi and psi - 180 give the
+  same background except for the pixels exactly on the axis, and there the
+  two directions' slope angles can disagree on which distances come out
+  exactly 0. Some upstream segments were normalised with the slope angle of
+  the reversed tube while their STAR file records the other direction (seen
+  in a downscaled job: two whole tubes at slope 46/33, recorded psi
+  54.344672, normalised with -125.65532809790031, which leaves 4 axis pixels
+  out of the background). Segments that still differ are tried with that
+  angle too, kept where it reproduces them; the report says how many
+  segments were "traced from the other end", and `--particle_report`'s
+  `psi_from_slope` column is 1 for the slope angle, 2 for the reversed one.
+  `--rebuild_unreadable` rebuilds with the forward slope angle only.
+
 On the tutorial's three Extract jobs (13,655 particles, written by a 5.0 beta):
 628.5 MB of stacks became 417 KB of descriptors; a downstream Select set read
 through the converted stacks differs from before only in the 3,258 pixels the
