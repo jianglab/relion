@@ -750,7 +750,8 @@ void readAberratedCtf(const ParticleCtf& p, long P, CTF& c)
  * performPerImageOperations then rescales, re-windows, normalises and inverts,
  * and the stack writer rounds to float or half. */
 void extractOne(const Micrograph& m, const Recipe& r, long xpos, long ypos, double psi,
-                double cx, double cy, double angle, const ParticleCtf* ctf, MultidimArray<RFLOAT>& out)
+                double cx, double cy, double angle, const ParticleCtf* ctf, MultidimArray<RFLOAT>& out,
+                bool round = true)
 {
 	Image<RFLOAT> I;
 	if (r.rectangular() || r.rotated)
@@ -848,11 +849,12 @@ void extractOne(const Micrograph& m, const Recipe& r, long xpos, long ypos, doub
 		          r.helical, r.helical_radius, 0., psi);   // tilt is ignored for 2D segments
 	if (r.invert_contrast) invert_contrast(I);
 
-	FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(I())
-	{
-		RFLOAT& v = DIRECT_MULTIDIM_ELEM(I(), n);
-		v = r.float16 ? (RFLOAT)half2float(float2half((float)v)) : (RFLOAT)(float)v;
-	}
+	if (round)
+		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(I())
+		{
+			RFLOAT& v = DIRECT_MULTIDIM_ELEM(I(), n);
+			v = r.float16 ? (RFLOAT)half2float(float2half((float)v)) : (RFLOAT)(float)v;
+		}
 	out = I();
 	out.setXmippOrigin();
 }
@@ -1140,7 +1142,8 @@ void copyPolished(const VStack& v, const Polished& p, size_t i, MultidimArray<RF
 	out.setXmippOrigin();
 }
 
-void extractIndex(const Micrograph* m, const VStack& v, size_t i, MultidimArray<RFLOAT>& out, const Polished* pinned = NULL)
+void extractIndex(const Micrograph* m, const VStack& v, size_t i, MultidimArray<RFLOAT>& out, const Polished* pinned = NULL,
+                  bool round = true)
 {
 	if (v.polish)
 	{
@@ -1151,7 +1154,7 @@ void extractIndex(const Micrograph* m, const VStack& v, size_t i, MultidimArray<
 	const bool rot = v.recipe.rotated;
 	extractOne(*m, v.recipe, v.x[i], v.y[i], psiOf(v, i),
 	           rot ? v.cx[i] : 0., rot ? v.cy[i] : 0., rot ? v.angle[i] : 0.,
-	           v.ctf.empty() ? NULL : &v.ctf[i], out);
+	           v.ctf.empty() ? NULL : &v.ctf[i], out, round);
 }
 
 // ---------------------------------------------------------------------------
@@ -1959,7 +1962,7 @@ bool isVirtualStackFile(const std::string& path)
 	return yes;
 }
 
-void computeParticles(const std::string& fn_vstack, std::vector<MultidimArray<RFLOAT> >& out)
+void computeParticles(const std::string& fn_vstack, std::vector<MultidimArray<RFLOAT> >& out, bool round)
 {
 	std::shared_ptr<VStack> v = getVStack(fn_vstack);
 	verifyMicrograph(*v);
@@ -1973,7 +1976,7 @@ void computeParticles(const std::string& fn_vstack, std::vector<MultidimArray<RF
 
 	out.assign(v->x.size(), MultidimArray<RFLOAT>());
 	for (size_t k = 0; k < order.size(); k++)
-		extractIndex(m.get(), *v, order[k], out[order[k]]);
+		extractIndex(m.get(), *v, order[k], out[order[k]], NULL, round);
 }
 
 void forget(const std::string& fn_vstack)

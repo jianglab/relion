@@ -57,6 +57,8 @@
 #include <algorithm>
 #include <exception>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -271,6 +273,16 @@ struct StackTask {
 	bool unreadable = false;                        // the stack file itself cannot be read
 };
 
+/// One differing pixel of a particle (--particle_report's pixel file).
+struct PixelDiff {
+	long x = 0, y = 0;       ///< from the box centre (RELION's origin), y down
+	double axis = NAN;       ///< helical: signed distance from the tube axis, in pixels
+	double stack = 0, virt = 0;
+	double exact = 0;        ///< the virtual pixel before rounding to float32 or float16
+	long long ulps = 0;      ///< stack - virtual, in values of the stack's type
+	double fraction = 0;     ///< where exact lies between the two values around it (see roundingFraction)
+};
+
 /// How one particle of a stack compares with its virtual particle.
 struct ParticleCheck {
 	long differing = 0;      ///< pixels that differ (pre-5.0 float16 doubled pixels not counted)
@@ -281,7 +293,11 @@ struct ParticleCheck {
 	long mask_edge = -1;     ///< helical: pixels on the edge of the background mask (-1: not helical)
 	int off_edge = -1;       ///< the box reaches over the micrograph's edge (1), does not (0), unknown (-1)
 	bool psi_from_slope = false;   ///< compared with psi taken from the tube's whole-pixel slope
+	std::vector<PixelDiff> pixels; ///< --particle_report: the largest differences (at most PIXELS_REPORTED)
 };
+
+/// Differing pixels per particle that --particle_report lists, largest |diff| first.
+const size_t PIXELS_REPORTED = 20;
 
 struct StackResult {
 	enum Status { IDENTICAL, FLOAT16_FIX, DIFFERENT, SKIPPED,
@@ -303,6 +319,16 @@ struct StackResult {
 	// job says about where relion_preprocess's psi came from (--rebuild_unreadable)
 	long slope_needed = 0, recorded_needed = 0;
 };
+
+/// The pixel file next to a --particle_report: report.tsv -> report_pixels.tsv
+std::string pixelReportName(const std::string& fn)
+{
+	const size_t slash = fn.find_last_of('/');
+	const size_t dot = fn.find_last_of('.');
+	if (dot == std::string::npos || (slash != std::string::npos && dot < slash) || dot == slash + 1)
+		return fn + "_pixels";
+	return fn.substr(0, dot) + "_pixels" + fn.substr(dot);
+}
 
 /// First informative line of an error message (REPORT_ERROR texts may start with a bare "ERROR:")
 std::string firstLine(const std::string& msg)
@@ -329,6 +355,41 @@ inline bool isDoubledPixel(RFLOAT stack_value, RFLOAT virtual_value)
 	if (virtual_value == 0 || stack_value != 2 * virtual_value) return false;
 	int e;
 	return std::frexp(std::fabs(virtual_value), &e) == 0.5;
+}
+
+/* Values of the stack's type in a monotonic integer order: the difference of
+ * two is how many representable values (ulps) apart they are. */
+inline long long orderedBits(double v, bool half)
+{
+	if (half)
+	{
+		const long long b = float2half((float)v);
+		return (b & 0x8000) ? -(b & 0x7fff) : b;
+	}
+	float f = (float)v;
+	int32_t b;
+	memcpy(&b, &f, sizeof(b));
+	return (b < 0) ? -(long long)(b & 0x7fffffff) : (long long)b;
+}
+
+inline double fromOrderedBits(long long o, bool half)
+{
+	if (half) return half2float((float16)(o < 0 ? (0x8000 | -o) : o));
+	const int32_t b = (o < 0) ? (int32_t)(0x80000000u | (uint32_t)(-o)) : (int32_t)o;
+	float f;
+	memcpy(&f, &b, sizeof(f));
+	return f;
+}
+
+/* Where an unrounded value lies between the two values of the stack's type
+ * around it: 0 on the lower, 1 on the upper, 0.5 halfway. A value within a
+ * hair of 0.5 rounds either way on the slightest change in the computation. */
+inline double roundingFraction(double exact, bool half)
+{
+	long long o = orderedBits(exact, half);
+	if (fromOrderedBits(o, half) > exact) o--;
+	const double lo = fromOrderedBits(o, half), hi = fromOrderedBits(o + 1, half);
+	return (hi > lo) ? (exact - lo) / (hi - lo) : 0.;
 }
 
 /* Pixels of an nx x ny helical segment whose place in the background mask of
@@ -372,7 +433,7 @@ public:
 		sample = textToInteger(parser.getOption("--sample", "Dry run only: check this many stacks per job, spread evenly over its micrographs, and estimate the savings of the whole job from them (0: check every stack)", "0"));
 		follow_links = parser.checkOption("--follow_links", "Also convert Extract jobs whose directory is a symbolic link (by default these, often another user's jobs linked into this project, are skipped and left as they are)");
 		max_stacks = textToInteger(parser.getOption("--max_stacks", "Consider at most this many stacks per job, the first ones (for a trial run; -1: all)", "-1"));
-		fn_report = parser.getOption("--particle_report", "Write a tab-separated line for every particle of every stack that is not reproduced (relative paths: from where this program is started)", "");
+		fn_report = parser.getOption("--particle_report", "Write a tab-separated line for every particle of every stack that is not reproduced, and, to the same name with _pixels before the extension, the largest differing pixels of each particle that differs, with the virtual value before rounding (relative paths: from where this program is started)", "");
 		verb = textToInteger(parser.getOption("--verb", "Verbosity", "1"));
 		if (parser.checkForErrors())
 			REPORT_ERROR("Errors encountered on the command line (see above), exiting...");
@@ -391,6 +452,11 @@ public:
 			if (!report) REPORT_ERROR("Cannot write the particle report " + fn_report);
 			report << "job\tstack\tparticle\tcentres\tcoord_x\tcoord_y\ttube\tpsi\tpsi_from_slope\tmask_edge_pixels\toff_mic_edge"
 			       << "\tdiffering_pixels\tmax_diff\tfit_a\tfit_b\tfit_rms\n";
+			fn_pixels = pixelReportName(fn_report);
+			pixel_report.open(fn_pixels.c_str());
+			if (!pixel_report) REPORT_ERROR("Cannot write the pixel report " + fn_pixels);
+			pixel_report << "job\tstack\tparticle\tx\ty\taxis_dist\tstack_value\tvirtual_value\texact_value"
+			             << "\tulps\trounding_fraction\n";
 		}
 		if (chdir(fn_project.c_str()) != 0)
 			REPORT_ERROR("Cannot enter project directory " + fn_project);
@@ -557,6 +623,8 @@ private:
 	IOParser parser;
 	std::string fn_project, jobs_arg, fn_report;
 	std::ofstream report;   // --particle_report
+	std::string fn_pixels;  // ... and its differing pixels, next to it
+	std::ofstream pixel_report;
 	bool do_convert, accept_fix, rebuild_unreadable, follow_links;
 	int nr_threads, sample, max_stacks, verb;
 	long job_checked = 0, job_total = 0;   // --sample: stacks of the current job checked, and in all
@@ -796,6 +864,14 @@ private:
 				       << std::setprecision(6) << p.max_diff << "\t";
 				if (differs) report << std::setprecision(9) << p.a << "\t" << p.b << "\t" << p.rms << "\n";
 				else report << "\t\t\n";
+				for (const PixelDiff& d : p.pixels)
+				{
+					pixel_report << job << "\t" << tasks[i].stack << "\t" << k + 1 << "\t" << d.x << "\t" << d.y << "\t";
+					if (!std::isnan(d.axis)) pixel_report << std::setprecision(6) << d.axis;
+					pixel_report << "\t" << std::setprecision(9) << d.stack << "\t" << d.virt << "\t"
+					             << std::setprecision(17) << d.exact << "\t"
+					             << d.ulps << "\t" << std::setprecision(9) << d.fraction << "\n";
+				}
 			}
 		}
 
@@ -821,7 +897,7 @@ private:
 				std::cout << "       boxes over the micrograph's edge: " << pc.edge_diff << " of the " << pc.differing
 				          << " that differ, " << pc.edge_same << " of the " << same << " that match" << std::endl;
 			if (report.is_open())
-				std::cout << "       each particle: " << fn_report << std::endl;
+				std::cout << "       each particle: " << fn_report << "; their differing pixels: " << fn_pixels << std::endl;
 		}
 		if (n_unread) unreadable_jobs.push_back(std::make_pair(job, n_unread));
 		n_rebuilt_total += n_rebuilt;
@@ -1196,6 +1272,62 @@ private:
 		}
 	}
 
+	/* --particle_report: the differing pixels of each particle that differs,
+	 * the largest first, with the virtual pixel as computed, before the
+	 * rounding to the stack's type. A stack that differs by single pixels one
+	 * ulp apart, whose computed values lie within a hair of halfway between two
+	 * representable values, was computed the same way up to the last bits of
+	 * double precision (FFT, sums), which the rounding brought out. The
+	 * descriptor in tmp holds the centres and psi decided on. */
+	void differingPixels(const std::string& tmp, const vparticles::Recipe& recipe,
+	                     const MultidimArray<RFLOAT>& real, const std::vector<double>& psi, StackResult& r) const
+	{
+		std::vector<MultidimArray<RFLOAT> > exact;
+		vparticles::computeParticles(tmp, exact, false);
+		vparticles::forget(tmp);
+		const long nx = XSIZE(real), ny = YSIZE(real);
+		const size_t slice = (size_t)nx * ny;
+		const bool helical = recipe.helical && !psi.empty();
+		for (size_t k = 0; k < r.particles.size() && k < exact.size(); k++)
+		{
+			ParticleCheck& p = r.particles[k];
+			if (p.differing == 0) continue;
+			double a10 = 0, a11 = 0;
+			if (helical)
+			{
+				Matrix2D<RFLOAT> A;
+				Euler_angles2matrix(0., 0., psi[k], A, false);
+				A = A.transpose();
+				a10 = MAT_ELEM(A, 1, 0);
+				a11 = MAT_ELEM(A, 1, 1);
+			}
+			std::vector<PixelDiff> all;
+			for (size_t i = 0; i < slice; i++)
+			{
+				const double u = DIRECT_MULTIDIM_ELEM(exact[k], i);
+				const RFLOAT v = recipe.float16 ? (RFLOAT)half2float(float2half((float)u)) : (RFLOAT)(float)u;
+				const RFLOAT s = DIRECT_MULTIDIM_ELEM(real, k * slice + i);
+				if (s == v || (recipe.float16 && isDoubledPixel(s, v))) continue;
+				PixelDiff d;
+				d.x = (long)(i % nx) + FIRST_XMIPP_INDEX(nx);
+				d.y = (long)(i / nx) + FIRST_XMIPP_INDEX(ny);
+				if (helical) d.axis = a10 * d.x + a11 * d.y;
+				d.stack = s;
+				d.virt = v;
+				d.exact = u;
+				d.ulps = orderedBits(s, recipe.float16) - orderedBits(v, recipe.float16);
+				d.fraction = roundingFraction(u, recipe.float16);
+				all.push_back(d);
+			}
+			const size_t n = std::min(all.size(), PIXELS_REPORTED);
+			std::partial_sort(all.begin(), all.begin() + n, all.end(), [](const PixelDiff& a, const PixelDiff& b) {
+				return std::fabs(a.stack - a.virt) > std::fabs(b.stack - b.virt);
+			});
+			all.resize(n);
+			p.pixels.swap(all);
+		}
+	}
+
 	/* A DIFFERENT stack: which of its particles differ, and what sets them
 	 * apart from those that match. Fills in r.particles (mask edge, micrograph
 	 * edge) and returns the summary for the stack's line. */
@@ -1422,6 +1554,7 @@ private:
 				r.particles = m.particles;
 				for (size_t k = 0; k < psi.size(); k++) r.particles[k].psi_from_slope = (psi[k] != t.psi[k]);
 				r.particles_truncated = (centres == &t.truncated);
+				if (report.is_open()) differingPixels(tmp, recipe, real(), psi, r);
 				d << particleSummary(t, recipe, r);
 			}
 			else if (m.doubled > 0)

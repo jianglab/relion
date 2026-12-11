@@ -157,7 +157,9 @@ bool isVirtualStackFile(const std::string& path);
 
 /// Every particle of a descriptor, computed from the micrograph without
 /// touching the cache (for verification before a stack is replaced).
-void computeParticles(const std::string& fn_vstack, std::vector<MultidimArray<RFLOAT> >& out);
+/// With round false the pixels are left as computed, before the rounding to the
+/// stack's float32 or float16 (polished particles are stored rounded already).
+void computeParticles(const std::string& fn_vstack, std::vector<MultidimArray<RFLOAT> >& out, bool round = true);
 
 /// Drop a descriptor from this process's memo (after it was renamed or replaced).
 void forget(const std::string& fn_vstack);
