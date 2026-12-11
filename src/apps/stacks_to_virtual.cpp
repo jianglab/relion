@@ -292,7 +292,8 @@ struct ParticleCheck {
 	double a = 1., b = 0., rms = 0.;
 	long mask_edge = -1;     ///< helical: pixels on the edge of the background mask (-1: not helical)
 	int off_edge = -1;       ///< the box reaches over the micrograph's edge (1), does not (0), unknown (-1)
-	bool psi_from_slope = false;   ///< compared with psi taken from the tube's whole-pixel slope
+	int psi_from_slope = 0;        ///< compared with psi taken from the tube's whole-pixel slope (1), or from
+	                               ///< that of the tube traced from its other end (2); 0: the recorded psi
 	std::vector<PixelDiff> pixels; ///< --particle_report: the largest differences (at most PIXELS_REPORTED)
 };
 
@@ -315,6 +316,7 @@ struct StackResult {
 	std::vector<ParticleCheck> particles;   ///< DIFFERENT stacks: each particle, at the centres reported
 	bool particles_truncated = false;       ///< ... which are the truncated ones
 	long psi_from_slope = 0;                ///< helical segments whose psi was taken from their tube's whole-pixel slope
+	long psi_reversed = 0;                  ///< ... of those, the slope of the tube traced from its other end
 	// Segments reproduced exactly with one psi and not with the other: what the
 	// job says about where relion_preprocess's psi came from (--rebuild_unreadable)
 	long slope_needed = 0, recorded_needed = 0;
@@ -804,7 +806,7 @@ private:
 
 		// Report
 		long n_ident = 0, n_fix = 0, n_diff = 0, n_skip = 0, n_part = 0, n_trunc = 0, n_trunc_part = 0;
-		long n_unread = 0, n_rebuilt = 0, n_slope = 0, n_slope_seg = 0;
+		long n_unread = 0, n_rebuilt = 0, n_slope = 0, n_slope_seg = 0, n_reversed_seg = 0;
 		std::map<std::string, long> skip_reasons;
 		struct {
 			long particles = 0, differing = 0, mask_diff = 0, mask_same = 0, edge_diff = 0, edge_same = 0;
@@ -828,7 +830,7 @@ private:
 			if (r.truncated && (r.status == StackResult::IDENTICAL || r.status == StackResult::FLOAT16_FIX))
 				{ n_trunc++; n_trunc_part += r.n; }
 			if (r.psi_from_slope > 0 && (r.status == StackResult::IDENTICAL || r.status == StackResult::FLOAT16_FIX))
-				{ n_slope++; n_slope_seg += r.psi_from_slope; }
+				{ n_slope++; n_slope_seg += r.psi_from_slope; n_reversed_seg += r.psi_reversed; }
 			const bool counts = (r.status == StackResult::IDENTICAL) ||
 			                    (r.status == StackResult::FLOAT16_FIX && accept_fix) ||
 			                    (r.status == StackResult::REBUILT);
@@ -860,7 +862,7 @@ private:
 				       << std::setprecision(10) << tasks[i].coords[k].first << "\t" << tasks[i].coords[k].second << "\t"
 				       << tasks[i].tube[k] << "\t";
 				if (!tasks[i].psi.empty()) report << tasks[i].psi[k];
-				report << "\t" << (p.psi_from_slope ? 1 : 0) << "\t" << p.mask_edge << "\t" << p.off_edge << "\t" << p.differing << "\t"
+				report << "\t" << p.psi_from_slope << "\t" << p.mask_edge << "\t" << p.off_edge << "\t" << p.differing << "\t"
 				       << std::setprecision(6) << p.max_diff << "\t";
 				if (differs) report << std::setprecision(9) << p.a << "\t" << p.b << "\t" << p.rms << "\n";
 				else report << "\t\t\n";
@@ -910,7 +912,11 @@ private:
 		if (n_slope)
 			std::cout << "     " << n_slope << " stacks reproduced with the psi of " << n_slope_seg << " segments taken from"
 			          << " their tubes' whole-pixel slopes (relion_preprocess normalised them with psi at full precision;"
-			          << " the STAR file rounds it)" << std::endl;
+			          << " the STAR file rounds it)";
+		if (n_reversed_seg)
+			std::cout << "; " << n_reversed_seg << " of those segments with the slope of their tube traced from the other"
+			          << " end (psi 180 degrees from the recorded one)";
+		if (n_slope) std::cout << std::endl;
 		for (std::map<std::string, long>::const_iterator it = skip_reasons.begin(); it != skip_reasons.end(); ++it)
 			std::cout << "     skipped " << it->second << ": " << it->first << std::endl;
 		std::cout << "   " << humanBytes(saved_before) << " of stacks -> " << humanBytes(saved_after)
@@ -1528,8 +1534,51 @@ private:
 						psi = t.psi;
 				}
 			}
+
+			/* A tube can be traced from either end. psi and psi - 180 give the same
+			 * helical background, except where a pixel lies exactly on the axis:
+			 * then whether its distance a10 * x + a11 * y comes out exactly 0 (and
+			 * the pixel is left out) hinges on the last bits of the sine and cosine,
+			 * and the two directions' slope angles can disagree. Some upstream
+			 * segments were normalised with the slope angle of the reversed tube
+			 * (seen in a downscaled job: slope 46/33, recorded psi 54.344672,
+			 * normalised with -125.65532809790031). Tried for the segments that
+			 * still differ, kept where it reproduces them better. */
+			std::vector<char> reversed_used(psi.size(), 0);
+			if (m.differing > 0 && !t.psi.empty() && recipe.normalise)
+			{
+				std::vector<double> reversed = psi;
+				bool any = false;
+				for (size_t k = 0; k < reversed.size(); k++)
+				{
+					if (m.particles[k].differing == 0) continue;
+					const double back = (t.psi[k] > 0.) ? t.psi[k] - 180. : t.psi[k] + 180.;
+					const double a = slopeAngle(back);
+					if (a == back) continue;   // no whole-number slope: the background is the same
+					reversed[k] = a;
+					any = true;
+				}
+				if (any)
+				{
+					tried_slopes = true;
+					const Match mr = verify(*centres, reversed);
+					long n = 0;
+					for (size_t k = 0; k < psi.size(); k++)
+						if (reversed[k] != psi[k] && mr.particles[k].differing < m.particles[k].differing)
+						{
+							psi[k] = reversed[k];
+							reversed_used[k] = 1;
+							n++;
+						}
+					if (n > 0)
+						m = (psi == reversed) ? mr : verify(*centres, psi);
+				}
+			}
 			for (size_t k = 0; k < psi.size(); k++)
+			{
 				if (psi[k] != t.psi[k]) r.psi_from_slope++;
+				if (reversed_used[k]) r.psi_reversed++;
+			}
 
 			// The descriptor on disk must hold what was decided: rewrite it if the
 			// last attempt was another
@@ -1549,10 +1598,14 @@ private:
 				if (tried_truncated)
 					d << "; at truncated centres " << at_truncated.differing << " (max |diff| " << at_truncated.max_diff << ")";
 				if (tried_slopes)
-					d << "; with psi from whole-pixel tube slopes (" << r.psi_from_slope << " segments) "
-					  << m.differing << " (max |diff| " << m.max_diff << ")";
+				{
+					d << "; with psi from whole-pixel tube slopes (" << r.psi_from_slope << " segments";
+					if (r.psi_reversed) d << ", " << r.psi_reversed << " traced from the other end";
+					d << ") " << m.differing << " (max |diff| " << m.max_diff << ")";
+				}
 				r.particles = m.particles;
-				for (size_t k = 0; k < psi.size(); k++) r.particles[k].psi_from_slope = (psi[k] != t.psi[k]);
+				for (size_t k = 0; k < psi.size(); k++)
+					r.particles[k].psi_from_slope = reversed_used[k] ? 2 : (psi[k] != t.psi[k]) ? 1 : 0;
 				r.particles_truncated = (centres == &t.truncated);
 				if (report.is_open()) differingPixels(tmp, recipe, real(), psi, r);
 				d << particleSummary(t, recipe, r);
@@ -1569,7 +1622,10 @@ private:
 			}
 			if (r.truncated) d << " at truncated centres";
 			if (r.psi_from_slope > 0 && m.differing == 0)
+			{
 				d << ", " << r.psi_from_slope << " segments with psi from whole-pixel tube slopes";
+				if (r.psi_reversed) d << " (" << r.psi_reversed << " traced from the other end)";
+			}
 			r.detail = d.str();
 			r.bytes_after = fileSize(tmp);
 

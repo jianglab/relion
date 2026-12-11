@@ -923,6 +923,40 @@ def test_helical_psi_comes_back_from_the_tube_slope(relion_bin, filaments):
     assert np.array_equal(before, materialise(relion_bin, project, star, "after_sloped"))
 
 
+def test_helical_psi_from_the_tube_traced_from_its_other_end(relion_bin, filaments):
+    """A tube can be traced from either end, and psi and psi - 180 give the same
+    helical background except for the pixels exactly on its axis: whether their
+    distance comes out exactly 0 depends on the last bits of the sine and cosine.
+    Upstream jobs hold segments whose STAR file records psi 180 degrees from the
+    one they were normalised with. Here a tube at slope 2 is cut from its top
+    end (psi -116.565..., 23 pixels of the downscaled box on its axis come out
+    exactly 0 and are left out of the background) and its STAR files then
+    record the other direction (63.434949, 8 significant digits): neither that psi nor its slope
+    angle reproduces the segments; the slope angle of the reversed tube does."""
+    project = filaments
+    write_loop(project / "Coords" / "mic001_tubes.star",
+               [("", ["CoordinateX", "CoordinateY"], [(200, 20), (100, 220), (40, 60), (300, 210)])])
+    write_loop(project / "Coords" / "mic002_tubes.star",
+               [("", ["CoordinateX", "CoordinateY"], [(50, 250), (310, 70)])])
+    extract_job(relion_bin, project, "job023", HELICAL + DOWNSCALED_HELICAL)
+    stars = list((project / "Extract/job023").rglob("*.star"))
+    n = 0
+    for star in stars:
+        text = star.read_text()
+        n += text.count(" -116.56505 ")
+        star.write_text(text.replace(" -116.56505 ", "   63.434949 "))
+    assert n > 0, [s.read_text()[:2000] for s in stars]
+    star = project / "Extract/job023/particles.star"
+    before = materialise(relion_bin, project, star, "before_reversed")
+    stacks = stack_files(project, "job023")
+
+    out = convert(relion_bin, project, "--job", "Extract/job023", "--convert")
+    assert "2 identical" in out, out
+    assert "traced from the other end" in out, out
+    assert all(is_descriptor(p) for p in stacks), out
+    assert np.array_equal(before, materialise(relion_bin, project, star, "after_reversed"))
+
+
 def test_rebuilding_helical_stacks_takes_psi_as_the_job_did(relion_bin, filaments):
     """An unreadable helical stack cannot say which psi relion_preprocess
     normalised its segments with; the job's readable stacks can. Cut from
