@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from test_virtual_particles import (HELICAL, NX, NY, extract, filaments, finufft_available,  # noqa: F401
-                                    project, read_particles, run)
+                                    project, read_particles, run, write_loop)
 
 RECT = ["--coord_list", "coords.star", "--extract_size_x", "96", "--extract_size_y", "48",
         "--norm", "--bg_radius", "18", "--invert_contrast"]
@@ -197,3 +197,58 @@ def test_turned_helical_segments_from_coordinates(relion_bin, filaments):  # noq
     b, _ = read_map(project / "h_coords.mrc")
     assert a.shape == b.shape
     assert np.corrcoef(a.ravel(), b.ravel())[0, 1] > 0.999
+
+
+def mixed_star(project, virt, real, out):
+    """The virtual STAR file with the last particle's micrograph taken from the
+    real extraction, and the first particle's descriptor renamed to .mrcs as
+    relion_stacks_to_virtual leaves the stacks it converts."""
+    labels, vrows = read_particles(virt)
+    _, rrows = read_particles(real)
+    im, mic = labels.index("ImageName"), labels.index("MicrographName")
+    assert [r[mic] for r in vrows] == [r[mic] for r in rrows]
+    real_mic = vrows[-1][mic]
+    converted = vrows[0][im].split("@")[1]
+    renamed = converted[:-len(".vstack")] + ".mrcs"
+    (project / converted).rename(project / renamed)
+    rows = []
+    for v, r in zip(vrows, rrows):
+        row = list(v)
+        if v[mic] == real_mic:
+            row[im] = r[im]
+        elif row[im].endswith(converted):
+            row[im] = row[im][:-len(converted)] + renamed
+        rows.append(row)
+    assert any(r[im].endswith(".mrcs") and "@Extract/r/" in r[im] for r in rows)
+    assert any(r[im].endswith(renamed) for r in rows)
+    write_loop(project / "mixed_tmp.star", [("particles", labels, rows)])
+    out.write_text(virt.read_text().split("data_particles")[0] + (project / "mixed_tmp.star").read_text())
+    return out
+
+
+def test_mixed_real_and_virtual_stacks(relion_bin, project):  # noqa: F811
+    """A job relion_stacks_to_virtual converted in part: its descriptors keep
+    their .mrcs names and the stacks it kept are real. Each stack is told by its
+    contents; the particles of the real ones are read as they are, and the map
+    is the one of the all-virtual particles."""
+    if not finufft_available(relion_bin, project):
+        pytest.skip("RELION was built without FINUFFT")
+    virt = extract(relion_bin, project, "Extract/v", SQUARE, virtual=True)
+    real = extract(relion_bin, project, "Extract/r", SQUARE, virtual=False)
+    add_orientations(virt)
+    add_orientations(real)
+    r = reconstruct(relion_bin, project, virt, "all_virtual.mrc", ["--fused_extract"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    mixed = mixed_star(project, virt, real, project / "mixed.star")
+    r = reconstruct(relion_bin, project, mixed, "mixed.mrc", ["--fused_extract"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "1 of 2 particle stacks are real" in r.stdout, r.stdout
+    a, _ = read_map(project / "all_virtual.mrc")
+    b, _ = read_map(project / "mixed.mrc")
+    assert a.shape == b.shape
+    assert np.corrcoef(a.ravel(), b.ravel())[0, 1] > 0.999
+
+    # Real stacks cannot be put on another grid
+    r = reconstruct(relion_bin, project, mixed, "coarse.mrc", ["--fused_extract", "--angpix", "3.0"])
+    assert r.returncode != 0
+    assert "real stack" in r.stdout + r.stderr and "output grid" in r.stdout + r.stderr

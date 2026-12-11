@@ -416,24 +416,32 @@ def optics_row(star):
     return dict(zip(labels, next(l for l in lines if l and l[0] == "opticsGroup1")))
 
 
-@pytest.mark.parametrize("fit, mpi, fitted", [
-    (["--fit_defocus", "--fit_mode", "fpmff", "--kmin_defocus", "10"], False, []),
-    (["--fit_defocus", "--fit_mode", "fpmff", "--kmin_defocus", "10", "--ctf_pad"], False, []),
-    (["--fit_beamtilt", "--kmin_tilt", "10", "--fit_aberr"], False, ["BeamTiltX", "BeamTiltY", "EvenZernike"]),
-    (["--fit_aniso", "--kmin_mag", "10"], False, ["MagMat00", "MagMat01"]),
+@pytest.mark.parametrize("fit, mpi, fitted, as_mrcs", [
+    (["--fit_defocus", "--fit_mode", "fpmff", "--kmin_defocus", "10"], False, [], False),
+    (["--fit_defocus", "--fit_mode", "fpmff", "--kmin_defocus", "10"], False, [], True),
+    (["--fit_defocus", "--fit_mode", "fpmff", "--kmin_defocus", "10", "--ctf_pad"], False, [], False),
+    (["--fit_beamtilt", "--kmin_tilt", "10", "--fit_aberr"], False, ["BeamTiltX", "BeamTiltY", "EvenZernike"], False),
+    (["--fit_aniso", "--kmin_mag", "10"], False, ["MagMat00", "MagMat01"], False),
     (["--fit_defocus", "--fit_mode", "fpmff", "--kmin_defocus", "10", "--fit_beamtilt", "--kmin_tilt", "10"], True,
-     ["BeamTiltX"]),
-], ids=["defocus", "defocus_ctf_pad", "beamtilt_aberrations", "magnification", "defocus_beamtilt_mpi"])
-def test_ctf_refinement_fits_virtual_particles_as_plain(relion_bin, project, fit, mpi, fitted):
+     ["BeamTiltX"], False),
+], ids=["defocus", "defocus_mrcs_names", "defocus_ctf_pad", "beamtilt_aberrations", "magnification",
+        "defocus_beamtilt_mpi"])
+def test_ctf_refinement_fits_virtual_particles_as_plain(relion_bin, project, fit, mpi, fitted, as_mrcs):
     """CTF refinement fits premultiplied virtual particles as the plain particles their
     micrographs give (on the premultiplied pixels the defocus fit is about twice as noisy):
     every fitted value is the same to the digit as for plain extraction (serially), and the
-    output stays premultiplied."""
+    output stays premultiplied. Descriptors named .mrcs, as relion_stacks_to_virtual leaves
+    the stacks it converts, are told by their contents."""
     from fixtures import write_postprocess_star, write_volume_mrc
     plain_opts = ["--coord_list", "coords.star", "--extract_size", "64", "--norm", "--bg_radius", "20"]
     plain = extract(relion_bin, project, "Extract/plain", plain_opts, virtual=False)
     virt = extract(relion_bin, project, "Extract/virt",
                    plain_opts + ["--premultiply_ctf", "--premultiply_extract_size", "128"], virtual=True)
+    if as_mrcs:
+        for p in (project / "Extract/virt").rglob("*.vstack"):
+            p.rename(p.with_suffix(".mrcs"))
+        virt.write_text(virt.read_text().replace(".vstack", ".mrcs"))
+        assert ".vstack" not in virt.read_text()
 
     z, y, x = np.mgrid[-32:32, -32:32, -32:32]
     rng = np.random.default_rng(7)

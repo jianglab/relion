@@ -32,6 +32,8 @@
 #include <src/cache_init.h>
 #include <src/prefetch.h>
 #include <memory>
+#include <set>
+#include <string>
 
 class Reconstructor
 {
@@ -65,6 +67,9 @@ public:
 	// the options below play the role of relion_preprocess's
 	bool fused_direct = false;
 	vparticles::DirectRecipe fused_recipe;
+	// Particles of a fused run with virtual stacks that are in real stacks (some stacks of a job that
+	// relion_stacks_to_virtual kept): read as they are, so they must already be on the output grid
+	std::set<std::string> fused_real_stacks;
 
 	RFLOAT blob_radius, blob_alpha, angular_error, shift_error, angpix, maxres,
 	       helical_rise, helical_twist;

@@ -29,6 +29,7 @@
 #include <src/jaz/single_particle/ctf_helper.h>
 #include <src/jaz/single_particle/refinement_helper.h>
 #include <src/jaz/single_particle/stack_helper.h>
+#include <map>
 #include <src/jaz/single_particle/img_proc/image_op.h>
 #include <src/jaz/single_particle/parallel_ft.h>
 
@@ -146,14 +147,24 @@ void CtfRefiner::init()
 
 	if (virtual_plain)
 	{
+		// Every descriptor is read unpremultiplied, whatever its name: one that relion_stacks_to_virtual
+		// converted keeps its .mrcs name, so each stack is told by its contents (once)
 		std::vector<int> nvirtual(obsModel.numberOfOpticsGroups(), 0), nall(obsModel.numberOfOpticsGroups(), 0);
+		std::map<std::string, bool> is_virtual;
 		for (long p = 0; p < mdt0.numberOfObjects(); p++)
 		{
 			const int og = obsModel.getOpticsGroup(mdt0, p);
-			FileName img;
+			FileName img, stack;
+			long int no;
 			mdt0.getValue(EMDL_IMAGE_NAME, img, p);
+			img.decompose(no, stack);
 			nall[og]++;
-			if (vparticles::isVirtualStackFormat(img.getExtension())) nvirtual[og]++;
+			if (!obsModel.getCtfPremultiplied(og)) continue;   // only these groups change
+			std::map<std::string, bool>::iterator it = is_virtual.find(stack);
+			if (it == is_virtual.end())
+				it = is_virtual.insert(std::make_pair(std::string(stack), vparticles::isVirtualStackFormat(stack.getExtension())
+				                                                         || vparticles::isVirtualStackFile(stack))).first;
+			if (it->second) nvirtual[og]++;
 		}
 		for (int og = 0; og < obsModel.numberOfOpticsGroups(); og++)
 		{
