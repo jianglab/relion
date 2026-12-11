@@ -845,6 +845,39 @@ def test_particle_report_names_the_particles_that_differ(relion_bin, project):
     assert all(r["mask_edge_pixels"] == "-1" for r in rows)   # not helical
 
 
+def test_pixel_report_places_each_differing_pixel(relion_bin, project):
+    """Next to the particle report, report_pixels.tsv lists the differing
+    pixels: where they are in the box, both values, the virtual value before
+    rounding to float32, how many float32 values apart the two are, and where
+    the unrounded value lies between the two float32 values around it."""
+    extract_job(relion_bin, project, "job013", ["--coord_list", "coords.star", "--extract_size", "64",
+                "--norm", "--bg_radius", "20"])
+    stacks = stack_files(project, "job013")
+    slice_bytes = 4 * 64 * 64
+    with open(stacks[0], "r+b") as f:
+        f.seek(1024 + 4 * 1000)               # particle 1: row 15, column 40
+        f.write(np.float32(123.0).tobytes())
+        f.seek(1024 + slice_bytes + 4 * 2000)  # particle 2: row 31, column 16, one float32 up
+        v = np.frombuffer(f.read(4), dtype=np.float32)[0]
+        f.seek(1024 + slice_bytes + 4 * 2000)
+        f.write(np.nextafter(v, np.float32(np.inf), dtype=np.float32).tobytes())
+
+    out = convert(relion_bin, project, "--particle_report", "report.tsv")
+    assert "report_pixels.tsv" in out, out
+    pixels = read_report(project / "report_pixels.tsv")
+    assert [(p["particle"], p["x"], p["y"]) for p in pixels] == [("1", "8", "-17"), ("2", "-16", "-1")], pixels
+    assert all(p["job"] == "Extract/job013" and p["stack"].endswith("mic001.mrcs") for p in pixels)
+    assert all(p["axis_dist"] == "" for p in pixels)   # not helical
+    one, two = pixels
+    assert float(one["stack_value"]) == 123.0 and int(one["ulps"]) > 1000, one
+    assert two["ulps"] == "1", two
+    assert np.float32(float(two["stack_value"])) == np.nextafter(np.float32(float(two["virtual_value"])),
+                                                                 np.float32(np.inf), dtype=np.float32), two
+    for p in pixels:   # the unrounded value rounds to the virtual one and lies between its neighbours
+        assert np.float32(float(p["exact_value"])) == np.float32(float(p["virtual_value"])), p
+        assert 0 <= float(p["rounding_fraction"]) <= 1, p
+
+
 SLOPED_TUBES = {
     "mic001": [((40, 40), (340, 140)), ((60, 250), (260, 50))],    # slopes 1/3 and -1
     "mic002": [((30, 100), (330, 250)), ((180, 20), (187, 283))],  # 1/2, and steep
@@ -936,6 +969,9 @@ def test_particle_report_on_helical_segments(relion_bin, filaments):
     assert all(int(r["mask_edge_pixels"]) >= 0 and r["tube"] in ("1", "2") and r["psi"] for r in rows), rows
     differ = [r for r in rows if int(r["differing_pixels"]) > 0]
     assert [(r["particle"], r["differing_pixels"]) for r in differ] == [("1", "1")], differ
+    pixels = read_report(project / "report_pixels.tsv")   # 48 x 48 float16: row 20, column 40
+    assert [(p["particle"], p["x"], p["y"], float(p["stack_value"])) for p in pixels] == [("1", "16", "-4", 77.0)], pixels
+    assert pixels[0]["axis_dist"] != "", pixels   # helical: its distance from the tube axis
     # tube 1 (slope 1/3) with psi from the slope, tube 2 (psi 45) as recorded
     assert {r["psi_from_slope"] for r in rows if r["tube"] == "1" and r["particle"] != "1"} == {"1"}, rows
     assert {r["psi_from_slope"] for r in rows if r["tube"] == "2"} == {"0"}, rows

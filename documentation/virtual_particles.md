@@ -447,6 +447,22 @@ often over a terabyte per project. `relion_stacks_to_virtual` reclaims that:
   shows as a and b just off 1 and 0 with a small rms; one cut in a different
   place as a large rms.
 
+  Next to it, `file_pixels.tsv` (`_pixels` before the extension) lists the
+  differing pixels of each particle that differs, the 20 largest
+  differences first: the pixel's place in the box (x, y from the box centre,
+  y down), for helical segments its signed distance from the tube axis, the
+  stack's and the virtual value, the virtual value as computed (17 digits,
+  before rounding to float32 or float16), `ulps`, how many values of the
+  stack's type the two are apart, and `rounding_fraction`, where the
+  computed value lies between the two values of the stack's type around
+  it (0 on the lower, 1 on the upper). A stack whose remaining differences
+  are single pixels 1 ulp apart, with a rounding fraction within a hair of
+  0.5, was computed the same way: its computed values sat on a rounding
+  boundary, and differences in the last bits of double precision (FFTW's
+  version or plan, the CPU's vector instructions, the order of sums) sent
+  them the other way. Pixels many ulps apart, or many per particle, mean a
+  different computation.
+
   The helical background mask is why upstream helical jobs can fail
   verification: `relion_preprocess` computes the tube radius with
   `scale / extract_size` in integers, so in any downscaled extraction it is 0
