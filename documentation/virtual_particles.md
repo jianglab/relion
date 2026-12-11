@@ -505,7 +505,11 @@ the thing to run before deleting micrographs.
 
 Derived particles — subtraction output, simulations — are not windows of a
 micrograph and stay real stacks (polished particles can be virtual: see above). A STAR file can mix both
-kinds freely, since every name says what it is.
+kinds freely. Not every name says what it is: a stack that
+`relion_stacks_to_virtual` converted keeps its `.mrcs` name, so programs tell
+each stack by its first bytes (the image reader, CTF refinement's handling of
+premultiplied particles, `relion_reconstruct --fused_extract`, which reads
+the particles of real stacks as they are).
 
 ## What changes for the user
 

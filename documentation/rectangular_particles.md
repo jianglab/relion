@@ -218,8 +218,16 @@ match the stored particles:
   samples, with the background ellipse (rect) or tube (helical, psi = 0) scaled
   to the output pixel size.
 
-Without virtual stacks: if the first particle's image name is missing or not a
-virtual stack, the particles are cut from `rlnMicrographName` at
+Mixed stacks: each particle stack is told by its contents (a stack that
+`relion_stacks_to_virtual` converted keeps its `.mrcs` name). When some are
+virtual and some real, as in a job that `relion_stacks_to_virtual` converted
+in part, the output grid comes from the first virtual stack and the particles
+of the real stacks are read and transformed as they are. They must already be
+on the output grid (same box and pixel size); otherwise the run stops naming
+the stack, so leave out `--angpix`, `--box_x` and `--box_y` for such a set.
+
+Without virtual stacks: if no particle has an image name in a virtual stack,
+the particles are cut from `rlnMicrographName` at
 `rlnCoordinateX/Y` (micrograph pixels). There is no recipe to read, so the
 options say what `relion_preprocess` would have: `--angpix`, `--box_x`,
 `--box_y` (required), `--fused_norm` with `--fused_bg_radius` (output pixels),

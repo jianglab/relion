@@ -85,7 +85,7 @@ void Reconstructor::read(int argc, char **argv)
 	width_mask_edge = textToInteger(parser.getOption("--width_mask_edge", "Width (in pixels) of the soft edge on the mask", "3"));
 	is_reverse = parser.checkOption("--reverse_curvature", "Try curvature the other way around");
 	rect_box_z = textToInteger(parser.getOption("--box_z", "Rectangular particle images only: size (pixels) of the cuboid reconstruction along z (the filament axis). Default: the image length (x). The cuboid's x and y are the image width (y)", "-1"));
-	do_fused_extract = parser.checkOption("--fused_extract", "Particles are virtual stacks (.vstack): compute each one's Fourier transform directly from its micrograph on the output grid (--angpix, --box_x, --box_y), without an intermediate image");
+	do_fused_extract = parser.checkOption("--fused_extract", "Particles are virtual stacks (.vstack, or .mrcs converted by relion_stacks_to_virtual): compute each one's Fourier transform directly from its micrograph on the output grid (--angpix, --box_x, --box_y), without an intermediate image. Particles in real stacks among them are read as they are and must be on that grid; with no virtual stacks at all, particles are cut from rlnMicrographName at rlnCoordinateX/Y");
 	fused_box_x = textToInteger(parser.getOption("--box_x", "Fused extraction only: length (x, pixels, even) of the output particle images. Default: the same physical extent as the stored particles", "-1"));
 	fused_box_y = textToInteger(parser.getOption("--box_y", "Fused extraction only: width (y, pixels, even) of the output particle images. Default: the same physical extent as the stored particles", "-1"));
 	fused_recipe.normalise = parser.checkOption("--fused_norm", "Fused extraction from coordinates (particles that are not virtual stacks): normalise each particle as relion_preprocess --norm does");
@@ -229,16 +229,40 @@ void Reconstructor::initialise()
 		const bool has_image_name = DF.getValue(EMDL_IMAGE_NAME, fn_img);
 		if (do_fused_extract)
 		{
-			// Particles that are not virtual stacks are cut from their micrographs, given coordinates
-			FileName fn_first;
-			long int no_dummy;
+			// With any particle in a virtual stack, those are computed from their micrographs and
+			// the others, in real stacks, read as they are. With none, every particle is cut from
+			// its micrograph, given coordinates. Each stack is told by its contents: one that
+			// relion_stacks_to_virtual converted keeps its .mrcs name.
+			fused_direct = true;
 			if (has_image_name)
 			{
-				fn_img.decompose(no_dummy, fn_first);
-				fused_direct = !vparticles::isVirtualStackFile(fn_first);
+				std::set<std::string> seen;
+				FileName fn_first_virtual;
+				for (long int i = 0; i < DF.numberOfObjects(); i++)
+				{
+					FileName fn_i, fn_stack_i;
+					long int no_i;
+					DF.getValue(EMDL_IMAGE_NAME, fn_i, i);
+					fn_i.decompose(no_i, fn_stack_i);
+					if (!seen.insert(fn_stack_i).second) continue;
+					if (vparticles::isVirtualStackFile(fn_stack_i))
+					{
+						if (fused_direct) { fused_direct = false; fn_first_virtual = fn_i; }
+					}
+					else
+						fused_real_stacks.insert(fn_stack_i);
+				}
+				if (!fused_direct)
+				{
+					// The output grid comes from a virtual stack
+					fn_img = fn_first_virtual;
+					if (!fused_real_stacks.empty())
+						std::cout << " + Fused extraction: " << fused_real_stacks.size() << " of " << seen.size()
+						          << " particle stacks are real; their particles are read as they are" << std::endl;
+				}
+				else
+					fused_real_stacks.clear();
 			}
-			else
-				fused_direct = true;
 			if (fused_direct && !(DF.containsLabel(EMDL_MICROGRAPH_NAME) && DF.containsLabel(EMDL_IMAGE_COORD_X) && DF.containsLabel(EMDL_IMAGE_COORD_Y)))
 				REPORT_ERROR("ERROR: --fused_extract needs particles in virtual stacks (relion_preprocess --virtual), or a STAR file with rlnMicrographName, rlnCoordinateX and rlnCoordinateY.");
 		}
@@ -1052,7 +1076,24 @@ Image<RFLOAT> &img = tls_rec_ws ? tls_rec_ws->img : local_img;
 			FileName fn_stack;
 			long int img_no;
 			fn_img.decompose(img_no, fn_stack);
-			vparticles::readParticleFourier(fn_stack, img_no - 1, angpix, fused_nx, fused_ny, F2D);
+			if (fused_real_stacks.count(fn_stack) == 0)
+				vparticles::readParticleFourier(fn_stack, img_no - 1, angpix, fused_nx, fused_ny, F2D);
+			else
+			{
+				// A real stack: its particles must already be on the output grid
+				img.read(fn_img);
+				const RFLOAT stack_angpix = do_ignore_optics ? img.samplingRateX() : obsModel.getPixelSize(opticsGroup);
+				if (XSIZE(img()) != fused_nx || YSIZE(img()) != fused_ny || img().getDim() != 2 ||
+				    std::fabs(stack_angpix - angpix) > 1e-3 * angpix)
+					REPORT_ERROR("ERROR: --fused_extract: " + fn_stack + " is a real stack of " + integerToString(XSIZE(img())) + " x "
+					             + integerToString(YSIZE(img())) + " pixel images at " + floatToString(stack_angpix)
+					             + " A/pixel; mixed with virtual stacks, real stacks must be on the output grid ("
+					             + integerToString(fused_nx) + " x " + integerToString(fused_ny) + " at " + floatToString(angpix)
+					             + " A/pixel). Leave out --angpix, --box_x and --box_y, or run without --fused_extract.");
+				img().setXmippOrigin();
+				transformer.FourierTransform(img(), F2D);
+				CenterFFTbySign(F2D);
+			}
 		}
 
 		if (ABS(XX(trans)) > 0. || ABS(YY(trans)) > 0.)
