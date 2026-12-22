@@ -60,6 +60,7 @@
 #include <iostream>
 #include <string>
 #include <stdint.h>
+#include <dlfcn.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -2287,6 +2288,30 @@ void generateBinaryHelicalFourierMask(MultidimArray<RFLOAT> &mask, std::vector<R
 		}
 	}
 
+}
+
+std::string relionFftwIdentity()
+{
+#ifdef MKLFFT
+	return "MKL";
+#else
+	// Asked of the loaded library by name. Naming fftw_version in the code would copy it into the program at
+	// the size it had when linking, and cut it short when another library is loaded at run time
+#ifdef RELION_SINGLE_PRECISION
+	const char *version = (const char*)dlsym(RTLD_DEFAULT, "fftwf_version");
+#else
+	const char *version = (const char*)dlsym(RTLD_DEFAULT, "fftw_version");
+#endif
+	if (version == NULL || version[0] == '\0') return "";
+	std::string id = version;
+	for (size_t i = 0; i < id.size(); i++)
+		if (isspace((unsigned char)id[i])) id[i] = '_';   // one word: it is written to STAR files
+#ifdef RELION_SINGLE_PRECISION
+	id += "+single";
+#endif
+	if (planSettings().measure) id += "+measure";
+	return id;
+#endif
 }
 
 #if defined(MKLFFT) || defined(RELION_HAVE_FFTW_THREADS)

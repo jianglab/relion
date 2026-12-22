@@ -11,6 +11,7 @@ image reader, as every other program does).
 Run with RELION_BIN_DIR pointing at a built RELION bin directory.
 """
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -575,6 +576,98 @@ def test_converting_a_project_keeps_every_particle(relion_bin, project):
 
     # Converting again finds nothing left to do
     assert "already virtual" in convert(relion_bin, project, "--convert")
+
+
+def edit_descriptor(path, change):
+    path.write_text(change(path.read_text()))
+
+
+def recorded_fftw(path):
+    return re.search(r"^_rlnVirtualFftw +(\S+)", path.read_text(), re.M).group(1)
+
+
+def without_records(text):
+    """A descriptor as written before the FFTW library and the checksums were recorded."""
+    head, body = text.split("data_particles")
+    head = re.sub(r"_rlnVirtualFftw .*\n", "", head)
+    body = re.sub(r"_rlnVirtualPixelChecksum.*\n", "", body)
+    return head + "data_particles" + re.sub(r" +[0-9a-f]{16} *$", "", body, flags=re.M)
+
+
+def test_conversion_records_fftw_and_checksums(relion_bin, project):
+    """The FFTW library a stack was verified with and a hash of each particle are
+    recorded, and --check_converted compares the hashes with the pixels now."""
+    extract_job(relion_bin, project, "job030", ["--coord_list", "coords.star", "--extract_size", "64",
+                "--scale", "48", "--norm", "--bg_radius", "18", "--invert_contrast", "--float16"])
+    extract_job(relion_bin, project, "job031", ["--coord_list", "coords.star", "--extract_size", "56",
+                "--norm", "--bg_radius", "20"])
+    star = project / "Extract/job030/particles.star"
+    before = materialise(relion_bin, project, star, "before_fftw")
+    convert(relion_bin, project, "--convert")
+    stacks = stack_files(project, "job030")
+    fftw = recorded_fftw(stacks[0])
+    assert "fftw" in fftw.lower()
+    log = (project / "Extract/job030/virtual_conversion.log").read_text().splitlines()
+    assert log[0].startswith("# 20") and log[0].endswith("FFTW library: " + fftw), log[0]
+
+    files = {p: p.read_bytes() for p in (project / "Extract").rglob("*") if p.is_file()}
+    out = convert(relion_bin, project, "--check_converted")
+    n30, n31 = len(stacks), len(stack_files(project, "job031"))
+    assert f"virtual stacks {n30}: {n30} unchanged" in out, out
+    assert f"{n30} made with FFTW {fftw}" in out, out
+    assert f"Total: {n30 + n31} of {n30 + n31} stacks with checksums unchanged." in out, out
+    assert {p: p.read_bytes() for p in files} == files
+
+    # One particle that no longer comes out as recorded
+    def spoil_first(text):
+        at = text.index("_rlnVirtualPixelChecksum")
+        return text[:at] + re.sub(r"[0-9a-f]{16}", "0" * 16, text[at:], count=1)
+    edit_descriptor(stacks[0], spoil_first)
+    out = convert(relion_bin, project, "--job", "Extract/job030", "--check_converted")
+    assert re.search(r"1 of \d+ particles have CHANGED", out), out
+    assert f"{n30 - 1} unchanged, 1 CHANGED" in out, out
+
+    # Descriptors from before this was recorded are read as ever, and said to have nothing to check
+    for p in stacks:
+        edit_descriptor(p, without_records)
+        assert "Fftw" not in p.read_text() and "Checksum #" not in p.read_text()
+    out = convert(relion_bin, project, "--job", "Extract/job030", "--check_converted")
+    assert f"{n30} without checksums" in out and "CHANGED" not in out, out
+    assert f"{n30} made with FFTW not recorded" in out, out
+    assert np.array_equal(before, materialise(relion_bin, project, star, "after_fftw"))
+
+    r = run(relion_bin, project, ["relion_stacks_to_virtual", "--convert", "--check_converted"])
+    assert r.returncode != 0 and "not both" in r.stdout + r.stderr
+
+
+def test_another_fftw_library_is_pointed_out_once(relion_bin, project):
+    scaled = extract(relion_bin, project, "Extract/job032", ["--coord_list", "coords.star", "--extract_size", "64",
+                     "--scale", "48", "--norm", "--bg_radius", "18"], virtual=True)
+    plain = extract(relion_bin, project, "Extract/job033", ["--coord_list", "coords.star", "--extract_size", "56",
+                    "--norm", "--bg_radius", "20"], virtual=True)
+    note = "were made with the FFTW library"
+
+    def read(star, env=None):
+        r = run(relion_bin, project, ["relion_stack_create", "--i", str(star), "--o", "read"], env_extra=env)
+        assert r.returncode == 0, r.stdout + r.stderr
+        return r.stdout + r.stderr, read_mrc_stack(project / "read.mrcs")
+
+    text, before = read(scaled)
+    assert note not in text, text
+    # Measured plans are another way of computing as well
+    assert note in read(scaled, {"RELION_FFTW_PLANS": "measure", "RELION_FFTW_WISDOM": str(project / "wisdom")})[0]
+
+    descriptors = sorted((project / "Extract").rglob("*.vstack"))
+    assert len(list((project / "Extract/job032").rglob("*.vstack"))) > 1
+    for p in descriptors:
+        now = recorded_fftw(p)
+        edit_descriptor(p, lambda t: t.replace(now, "fftw-3.3.8-other"))
+    text, after = read(scaled)
+    assert text.count(note) == 1 and "fftw-3.3.8-other" in text and now in text, text
+    assert np.array_equal(before, after)
+    assert note not in read(scaled, {"OMPI_COMM_WORLD_RANK": "1"})[0]   # the first process says it
+    # No Fourier transform in this recipe: FFTW cannot change anything
+    assert note not in read(plain)[0]
 
 
 def test_converter_skips_linked_and_unwritable_jobs(relion_bin, project):

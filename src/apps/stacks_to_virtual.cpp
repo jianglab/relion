@@ -36,12 +36,19 @@
  * job's recipe, centres cut the way the job's verified stacks were cut, and
  * the job's pixel size: the particles the damaged file can no longer give.
  *
+ * A verdict holds for the FFTW library it was reached with: another version or
+ * build of it can turn the last bit of a few pixels in a million. Descriptors
+ * and the conversion log therefore name the library, and each particle's
+ * descriptor line holds a hash of its pixels, which --check_converted compares
+ * with the pixels computed now, whenever anyone wants to know.
+ *
  * This complete copyright notice must be included in any revised version of the
  * source code. Additional authorship citations may be added, but existing
  * author citations must be preserved.
  ***************************************************************************/
 
 #include <src/args.h>
+#include <src/fftw.h>
 #include <src/image.h>
 #include <src/metadata_table.h>
 #include <src/virtual_particles.h>
@@ -99,12 +106,17 @@ std::string linkTarget(const std::string& path)
  * an OpenMP critical section (the program is terminated): it is caught inside
  * and thrown again outside, where the caller's handler skips the stack. */
 void writeDescriptorSerially(const std::string& fn, const std::string& mic, const vparticles::Recipe& recipe,
-                             const std::vector<std::pair<long, long> >& centres, const std::vector<double>& psi)
+                             const std::vector<std::pair<long, long> >& centres, const std::vector<double>& psi,
+                             const std::vector<std::string>& checksums = std::vector<std::string>())
 {
 	std::exception_ptr failed;
 	#pragma omp critical(stacks_to_virtual_write)
 	{
-		try { vparticles::writeDescriptor(fn, mic, recipe, centres, psi); }
+		try
+		{
+			vparticles::writeDescriptor(fn, mic, recipe, centres, psi, std::vector<double>(), std::vector<double>(),
+			                            std::vector<double>(), std::vector<vparticles::ParticleCtf>(), checksums);
+		}
 		catch (...) { failed = std::current_exception(); }
 	}
 	if (failed) std::rethrow_exception(failed);
@@ -258,6 +270,28 @@ std::string describe(const vparticles::Recipe& r)
 	if (r.helical) s << ", helical";
 	s << (r.float16 ? ", float16" : ", float32");
 	return s.str();
+}
+
+/// Every virtual stack below dir, whatever its name (converted ones are still called .mrcs).
+void findVirtualStacks(const std::string& dir, std::vector<std::string>& out, int depth = 0)
+{
+	if (depth > 6) return;
+	DIR* d = opendir(dir.c_str());
+	if (d == NULL) return;
+	struct dirent* e;
+	while ((e = readdir(d)) != NULL)
+	{
+		const std::string name = e->d_name;
+		if (name == "." || name == "..") continue;
+		const std::string full = dir + "/" + name;
+		struct stat st;
+		if (lstat(full.c_str(), &st) != 0) continue;
+		if (S_ISDIR(st.st_mode)) { findVirtualStacks(full, out, depth + 1); continue; }
+		const size_t dot = name.rfind('.');
+		const std::string ext = (dot == std::string::npos) ? "" : name.substr(dot);
+		if ((ext == ".mrcs" || ext == ".vstack") && vparticles::isVirtualStackFile(full)) out.push_back(full);
+	}
+	closedir(d);
 }
 
 /// One stack to consider, gathered serially before the parallel work.
@@ -431,6 +465,7 @@ public:
 		do_convert = parser.checkOption("--convert", "Replace verified stacks (otherwise only verify and report; nothing is written)");
 		accept_fix = parser.checkOption("--accept_float16_fix", "Also convert float16 stacks whose only differences are pixels corrupted by the pre-5.0 float16 writer");
 		rebuild_unreadable = parser.checkOption("--rebuild_unreadable", "Also replace stacks that cannot be read (I/O errors, damaged files) by descriptors computed from their micrographs. These cannot be verified against the stack; without this option they are reported and kept");
+		check_converted = parser.checkOption("--check_converted", "Instead of converting: compute the particles of the stacks converted earlier again and compare them with the checksums recorded at conversion (nothing is written)");
 		nr_threads = textToInteger(parser.getOption("--j", "Number of threads", "1"));
 		sample = textToInteger(parser.getOption("--sample", "Dry run only: check this many stacks per job, spread evenly over its micrographs, and estimate the savings of the whole job from them (0: check every stack)", "0"));
 		follow_links = parser.checkOption("--follow_links", "Also convert Extract jobs whose directory is a symbolic link (by default these, often another user's jobs linked into this project, are skipped and left as they are)");
@@ -443,6 +478,8 @@ public:
 			REPORT_ERROR("--sample is for a dry run: converting checks, and replaces, every stack");
 		if (sample > 0 && max_stacks > 0)
 			REPORT_ERROR("Give --sample or --max_stacks, not both");
+		if (check_converted && do_convert)
+			REPORT_ERROR("Give --check_converted or --convert, not both");
 	}
 
 	void run()
@@ -466,7 +503,7 @@ public:
 		// Converting must not fill a cache: verification computes particles directly
 		setenv("RELION_VPARTICLE_CACHE", "off", 1);
 
-		if (!do_convert)
+		if (!do_convert && !check_converted)
 		{
 			const char* base = getenv("TMPDIR");
 			std::string tmpl = std::string((base && base[0]) ? base : "/tmp") + "/relion_stacks_to_virtual.XXXXXX";
@@ -500,6 +537,7 @@ public:
 		}
 		if (jobs.empty())
 			REPORT_ERROR("No Extract jobs found in " + fn_project);
+		if (check_converted) { checkConverted(jobs); return; }
 
 		std::cout << (do_convert ? " Converting" : " Checking (dry run; nothing will be written)")
 		          << " " << jobs.size() << " Extract job(s) in " << fn_project;
@@ -627,7 +665,7 @@ private:
 	std::ofstream report;   // --particle_report
 	std::string fn_pixels;  // ... and its differing pixels, next to it
 	std::ofstream pixel_report;
-	bool do_convert, accept_fix, rebuild_unreadable, follow_links;
+	bool do_convert, accept_fix, rebuild_unreadable, follow_links, check_converted;
 	int nr_threads, sample, max_stacks, verb;
 	long job_checked = 0, job_total = 0;   // --sample: stacks of the current job checked, and in all
 
@@ -638,6 +676,93 @@ private:
 		if (k >= n) { for (size_t i = 0; i < n; i++) out.push_back(i); return out; }
 		for (size_t i = 0; i < k; i++) out.push_back((size_t)(((2 * i + 1) * (unsigned long long)n) / (2 * k)));
 		return out;
+	}
+
+	/* --check_converted: are the particles of converted stacks still, bit for
+	 * bit, those of the stacks they replaced? */
+	void checkConverted(const std::vector<std::string>& jobs)
+	{
+		const std::string fftw_now = relionFftwIdentity();
+		std::cout << " Checking the converted stacks of " << jobs.size() << " Extract job(s) in " << fn_project
+		          << " against the checksums recorded at conversion" << std::endl
+		          << " FFTW library of this program: " << (fftw_now.empty() ? "unknown" : fftw_now) << std::endl;
+		long all_stacks = 0, all_changed = 0, all_differing = 0, all_particles = 0, all_failed = 0;
+		for (size_t j = 0; j < jobs.size(); j++)
+		{
+			std::string job = jobs[j];
+			while (job.size() > 1 && job[job.size() - 1] == '/') job.erase(job.size() - 1);
+			std::cout << std::endl << " " << job << "/" << std::endl;
+			if (!linkTarget(job).empty() && !follow_links)
+			{
+				std::cout << "   skipped: a symbolic link; --follow_links checks it too" << std::endl;
+				continue;
+			}
+			std::vector<std::string> stacks;
+			findVirtualStacks(job, stacks);
+			std::sort(stacks.begin(), stacks.end());
+			const size_t found = stacks.size();
+			if (max_stacks > 0 && (long)stacks.size() > max_stacks) stacks.resize(max_stacks);
+			if (sample > 0 && (long)stacks.size() > sample)
+			{
+				std::vector<std::string> picked;
+				const std::vector<size_t> at = spread(stacks.size(), sample);
+				for (size_t i = 0; i < at.size(); i++) picked.push_back(stacks[at[i]]);
+				stacks.swap(picked);
+			}
+
+			std::vector<vparticles::RecordedCheck> checks(stacks.size());
+			std::vector<std::string> failed(stacks.size());
+			#pragma omp parallel for schedule(dynamic) num_threads(nr_threads)
+			for (long i = 0; i < (long)stacks.size(); i++)
+			{
+				try { checks[i] = vparticles::checkRecorded(stacks[i]); }
+				catch (RelionError& e) { failed[i] = firstLine(e.msg); }
+			}
+
+			long same = 0, changed = 0, without = 0, bad = 0, particles = 0, differing = 0;
+			std::map<std::string, long> made_with;
+			for (size_t i = 0; i < stacks.size(); i++)
+			{
+				const vparticles::RecordedCheck& c = checks[i];
+				if (!failed[i].empty())
+				{
+					bad++;
+					std::cout << "     " << stacks[i] << ": could not be computed: " << failed[i] << std::endl;
+					continue;
+				}
+				made_with[c.fftw]++;
+				if (c.recorded == 0) { without++; continue; }
+				particles += c.recorded;
+				differing += c.differing;
+				if (c.differing > 0) changed++; else same++;
+				if (verb > 1 || c.differing > 0)
+					std::cout << "     " << stacks[i] << ": " << (c.differing > 0 ? integerToString(c.differing) + " of " +
+					             integerToString(c.recorded) + " particles have CHANGED" : std::string("unchanged")) << std::endl;
+			}
+			std::cout << "   virtual stacks " << stacks.size();
+			if (stacks.size() < found) std::cout << " (of " << found << ")";
+			std::cout << ": " << same << " unchanged";
+			if (changed) std::cout << ", " << changed << " CHANGED (" << differing << " of " << particles << " particles)";
+			if (without) std::cout << ", " << without << " without checksums (written by relion_preprocess or Polish, or converted before they were recorded)";
+			if (bad) std::cout << ", " << bad << " that could not be computed";
+			std::cout << std::endl;
+			for (std::map<std::string, long>::const_iterator it = made_with.begin(); it != made_with.end(); ++it)
+				std::cout << "     " << it->second << " made with FFTW " << (it->first.empty() ? "not recorded" : it->first) << std::endl;
+			all_stacks += same + changed;
+			all_changed += changed;
+			all_particles += particles;
+			all_differing += differing;
+			all_failed += bad;
+		}
+		std::cout << std::endl << " Total: " << all_stacks - all_changed << " of " << all_stacks
+		          << " stacks with checksums unchanged";
+		if (all_changed) std::cout << "; " << all_differing << " of " << all_particles << " particles CHANGED";
+		if (all_failed) std::cout << "; " << all_failed << " stacks could not be computed";
+		std::cout << "." << std::endl;
+		if (all_changed)
+			std::cout << " About 1 particle in 100 changed, or fewer: another FFTW library rounds single pixels differently, which is\n"
+			          << " harmless; the library the stacks were made with gives the original bits back. Most particles changed: something\n"
+			          << " else computes them differently. See \"Another FFTW library\" in documentation/virtual_particles.md." << std::endl;
 	}
 
 	// Per job, for helical recipes
@@ -813,7 +938,17 @@ private:
 			bool helical = false, mic_known = false;
 		} pc;   // the particles of the stacks not reproduced
 		std::ofstream log;
-		if (do_convert) log.open((job + "/virtual_conversion.log").c_str(), std::ios::app);
+		if (do_convert)
+		{
+			log.open((job + "/virtual_conversion.log").c_str(), std::ios::app);
+			// What the verdicts below were reached with
+			char when[32] = "";
+			const time_t now = time(NULL);
+			struct tm tm;
+			if (localtime_r(&now, &tm) != NULL) strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", &tm);
+			const std::string fftw = relionFftwIdentity();
+			log << "# " << when << " FFTW library: " << (fftw.empty() ? "unknown" : fftw) << "\n";
+		}
 		for (size_t i = 0; i < results.size(); i++)
 		{
 			const StackResult& r = results[i];
@@ -1251,6 +1386,10 @@ private:
 				for (size_t p = 0; p < virt.size(); p++)
 					if (XSIZE(virt[p]) != recipe.outputSize() || YSIZE(virt[p]) != recipe.outputSizeY())
 						REPORT_ERROR("computed particles of the wrong size");
+				// Unverified, but later checks can tell whether they still come out as they did now
+				std::vector<std::string> checksums(virt.size());
+				for (size_t p = 0; p < virt.size(); p++) checksums[p] = vparticles::particleChecksum(virt[p], recipe.float16);
+				writeDescriptorSerially(tmp, t.mic, recipe, *centres, psi, checksums);
 			}
 			catch (RelionError& e)
 			{
@@ -1425,7 +1564,12 @@ private:
 
 			// Write a descriptor with these centres, compute its particles and
 			// compare them with the stack
-			struct Match { long differing = 0, doubled = 0; double max_diff = 0; std::vector<ParticleCheck> particles; };
+			struct Match {
+				long differing = 0, doubled = 0;
+				double max_diff = 0;
+				std::vector<ParticleCheck> particles;
+				std::vector<std::string> checksums;   // of the virtual particles
+			};
 			auto verify = [&](const std::vector<std::pair<long, long> >& centres, const std::vector<double>& psi)
 			{
 				writeDescriptorSerially(tmp, t.mic, recipe, centres, psi);
@@ -1437,8 +1581,10 @@ private:
 					             integerToString(t.centres.size()));
 				Match m;
 				m.particles.resize(virt.size());
+				m.checksums.resize(virt.size());
 				for (size_t k = 0; k < virt.size(); k++)
 				{
+					m.checksums[k] = vparticles::particleChecksum(virt[k], recipe.float16);
 					ParticleCheck& p = m.particles[k];
 					for (size_t i = 0; i < slice; i++)
 					{
@@ -1580,12 +1726,13 @@ private:
 				if (reversed_used[k]) r.psi_reversed++;
 			}
 
-			// The descriptor on disk must hold what was decided: rewrite it if the
-			// last attempt was another
-			if (tried_slopes || (tried_truncated && centres != &t.truncated))
-			{
+			// The descriptor on disk must hold what was decided, which the last
+			// attempt need not have been. A reproduced stack's holds the checksums of
+			// its particles too: m is the comparison made with these centres and psi
+			if (m.differing == 0)
+				writeDescriptorSerially(tmp, t.mic, recipe, *centres, psi, m.checksums);
+			else if (tried_slopes || (tried_truncated && centres != &t.truncated))
 				writeDescriptorSerially(tmp, t.mic, recipe, *centres, psi);
-			}
 			r.truncated = (centres == &t.truncated) && m.differing == 0;
 			r.doubled = m.doubled;
 			r.max_diff = m.max_diff;

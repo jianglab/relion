@@ -817,6 +817,8 @@ enum EMDLabel
 	EMDL_VSTACK_POLISH,
 	EMDL_VSTACK_FRAME_WEIGHTS,
 	EMDL_VSTACK_TRACK,
+	EMDL_VSTACK_FFTW,
+	EMDL_VSTACK_PIXEL_CHECKSUM,
 
 	EMDL_UNKNOWN_LABEL,
 
@@ -1449,6 +1451,8 @@ private:
 		EMDL::addLabel(EMDL_VSTACK_POLISH, EMDL_STRING, "rlnVirtualPolish", "How Polish recombines the frames of a virtual polished stack, full precision: corrected micrographs STAR file, first and last frame, EER upsampling and grouping, movie, coordinate and particle pixel sizes, hot pixel threshold, box, pixel size and output size");
 		EMDL::addLabel(EMDL_VSTACK_FRAME_WEIGHTS, EMDL_STRING, "rlnVirtualFrameWeights", "Per-frame dose weights of a virtual polished stack, full precision: sigma (pixels) and scale of each frame");
 		EMDL::addLabel(EMDL_VSTACK_TRACK, EMDL_STRING, "rlnVirtualTrack", "Motion track of a virtual polished particle, full precision: x and y shift (pixels at the particle pixel size) per frame");
+		EMDL::addLabel(EMDL_VSTACK_FFTW, EMDL_STRING, "rlnVirtualFftw", "FFTW library (version and instruction sets) of the program that wrote a virtual stack; another one can change rare pixels in their last bit");
+		EMDL::addLabel(EMDL_VSTACK_PIXEL_CHECKSUM, EMDL_STRING, "rlnVirtualPixelChecksum", "Hash of a virtual particle's pixels when its stack was converted; relion_stacks_to_virtual --check_converted compares it with the pixels computed now");
 		EMDL::addLabel(EMDL_CLASS2D_CONSENSUS_SOURCE_CLASSES, EMDL_INT, "rlnClass2DConsensusSourceClasses", "Number of classes in each source replica");
 		EMDL::addLabel(EMDL_CLASS2D_CONSENSUS_OCCUPIED_CLASSES, EMDL_INT, "rlnClass2DConsensusOccupiedClasses", "Number of consensus classes with assigned particles");
 		EMDL::addLabel(EMDL_CLASS2D_CONSENSUS_PATTERNS, EMDL_INT, "rlnClass2DConsensusPatterns", "Number of distinct cross-run assignment patterns");

@@ -93,6 +93,7 @@ STAR file (so it can be read and diffed by hand):
     _rlnVirtualBlackDust           -1
     _rlnVirtualInvertContrast      1
     _rlnVirtualFloat16             1          # round like --float16 stacks
+    _rlnVirtualFftw                fftw-3.3.10-sse2-avx   # library of the program that wrote it
 
     data_particles
     loop_
@@ -106,6 +107,13 @@ The coordinates are the **whole-pixel centres the extraction windows around** â€
 recentring) â€” not the raw coordinates. Storing the raw values would let text
 round-off move a particle by a pixel: 1829.9999999 truncates to 1829, but
 prints as 1830.000000.
+
+`rlnVirtualFftw` and, in converted stacks, a hash of each particle's pixels
+(`rlnVirtualPixelChecksum`) only record what the particles were made and checked
+with (see "Another FFTW library" below). They don't change what is computed.
+Descriptors without them are read as before; a build from before they existed
+reads the same particles from descriptors with them, but prints a line "will
+ignore ... the unknown label" for each of the two in every stack it opens.
 
 The recipe covers plain 2D extraction, helical segments, rectangular and turned
 boxes, and CTF premultiplication (below). Phase flipping and 3D sub-tomograms
@@ -379,7 +387,14 @@ often over a terabyte per project. `relion_stacks_to_virtual` reclaims that:
   micrograph and compared pixel for pixel with the stack; only a stack
   reproduced exactly is replaced, atomically (`rename`), so a reader sees the
   old stack or the descriptor, never a mixture. Without `--convert` nothing is
-  written. Each converted job gets `virtual_conversion.log`.
+  written. Each converted job gets `virtual_conversion.log`, which names the
+  FFTW library the verdicts were reached with, and each descriptor a hash of
+  every particle's pixels.
+- **Checking later.** `--check_converted` computes the particles of converted
+  stacks again and compares them with those hashes (nothing is written;
+  `--job`, `--sample` and `--j` work as in a dry run). Run it after a new
+  build, FFTW or cluster. Stacks converted before the hashes existed, and
+  virtual stacks written by `relion_preprocess` or Polish, have none.
 - **Truncated centres.** Upstream `relion_preprocess` cuts each box around the
   truncated coordinate, this one around the rounded coordinate, so a particle
   whose coordinate has a fraction of .5 or more sits one pixel apart in the
@@ -508,6 +523,46 @@ old writer had doubled.
 must include this reader.** An older build reads a descriptor as an MRC stack
 and stops with "unsupported MRC mode"; external programs (cryoSPARC, cryoDRGN,
 ...) cannot read it at all. Materialise a copy for them first.
+
+### Another FFTW library
+
+"Bit for bit" holds for one FFTW library. Rescaling (and CTF premultiplication,
+and Polish) goes through Fourier transforms, and another FFTW version, or the
+same version built for other instruction sets, adds its terms in another order.
+The last bits of double precision then differ, and a pixel whose value lies
+almost exactly between two float32 (or float16) values is rounded the other way:
+about 1 pixel in 6 million, by about one step of that type. **It doesn't matter for
+any result.** It matters when a comparison is meant to be exact:
+
+- **Old stacks that are "not reproduced".** In December 2026, 49 of 50 sampled
+  stacks of a 2022 job (RELION 4.0's time, box 1024 -> 256, float32) were
+  DIFFERENT with the lab's conda FFTW, 1-2% of the particles by one pixel each,
+  on every node and with every build tried. The same program with only its FFTW
+  replaced by the one RELION 5.0 had built for itself (3.3.8, configured with
+  `--enable-avx`) reproduced all 50. RELION built its own FFTW that way from
+  3.1.2 until April 2025, when it had to.
+- **Particles converted or extracted with one library and read with another**
+  can differ in such pixels from those that were verified. A program that finds
+  another library recorded in a virtual stack says so once, in a NOTE, and goes
+  on. `RELION_FFTW_PLANS=measure` counts as another library, because measured
+  plans differ too.
+
+To see whether FFTW is why a stack is not reproduced, repeat the dry run with
+the other library loaded in its place (it must be a shared library):
+
+    F=/path/to/relion-5.0/external/fftw/lib
+    LD_PRELOAD="$F/libfftw3.so.3 $F/libfftw3f.so.3" relion_stacks_to_virtual --project . --job Extract/job005 --sample 50
+
+Don't add `--convert` to that unless the RELION builds that will read the
+particles use that library as well: with another one, they would regenerate those
+few pixels differently from the stacks just deleted. Leave such stacks real
+instead.
+
+To keep converted projects exact, pin the FFTW version and build in the
+environment RELION is linked against, and keep a copy of the library. After a
+change, `relion_stacks_to_virtual --check_converted` tells what it did: about 1
+particle in 100 or fewer changed is FFTW's rounding; most of them changed is
+something else. Caches hold the pixels of whichever library filled them.
 
 ### Getting real stacks back
 

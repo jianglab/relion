@@ -333,6 +333,36 @@ std::string recipeKeyString(const VStack& v)
 	return s.str();
 }
 
+/// Whether computing the particles takes Fourier transforms, whose last bits depend on the FFTW library.
+bool usesFourierTransforms(const VStack& v)
+{
+	const Recipe& r = v.recipe;
+	return v.polish || r.premultiplied() || (r.scale > 0 && r.scale != r.extract_size)
+	       || (r.rotated && r.interpolation == RESAMPLE_NUFFT);
+}
+
+/* Particles are verified, and regenerated, bit for bit with one FFTW library.
+ * Another version, or one built for other instruction sets, rounds a few
+ * pixels in a million the other way. That is harmless, but nobody would know
+ * why two runs differ in their last digits: say so once, on the first process. */
+void warnOtherFftw(const VStack& v, const std::string& recorded)
+{
+	static std::atomic<bool> warned(false);
+	if (recorded.empty() || !usesFourierTransforms(v)) return;
+	static const std::string now = relionFftwIdentity();
+	if (now.empty() || now == recorded || warned.exchange(true)) return;
+	for (const char* name : {"OMPI_COMM_WORLD_RANK", "PMI_RANK", "PMIX_RANK"})
+	{
+		const char* rank = getenv(name);
+		if (rank != NULL) { if (atoi(rank) > 0) return; break; }
+	}
+	std::cerr << " NOTE: the virtual particles of " << v.path << " were made with the FFTW library " << recorded
+	          << ", and this program uses " << now << ". A few pixels in a million may differ in their last digit,"
+	          << " which does not affect results, but the particles are no longer guaranteed"
+	          << " to be bit for bit those they were checked against. This is said once, for the first such stack."
+	          << " See \"Another FFTW library\" in documentation/virtual_particles.md." << std::endl;
+}
+
 std::shared_ptr<VStack> getVStack(const std::string& path)
 {
 	std::lock_guard<std::mutex> guard(g_mutex);
@@ -487,6 +517,9 @@ std::shared_ptr<VStack> getVStack(const std::string& path)
 	}
 
 	if (g_read_unpremultiplied) r.premultiply_size = -1;
+
+	std::string fftw;
+	if (head.getValue(EMDL_VSTACK_FFTW, fftw, 0)) warnOtherFftw(*v, fftw);
 
 	// Premultiplied: the CTF the particle STAR file gives now replaces the recorded one where it changed
 	if (r.premultiplied())
@@ -1979,6 +2012,49 @@ void computeParticles(const std::string& fn_vstack, std::vector<MultidimArray<RF
 		extractIndex(m.get(), *v, order[k], out[order[k]], NULL, round);
 }
 
+std::string particleChecksum(const MultidimArray<RFLOAT>& particle, bool half)
+{
+	uint64_t h = 1469598103934665603ULL;
+	for (long n = 0; n < (long)NZYXSIZE(particle); n++)
+	{
+		const float f = (float)DIRECT_MULTIDIM_ELEM(particle, n);
+		if (half)
+		{
+			const float16 v = float2half(f);
+			h = fnv1a((const unsigned char*)&v, sizeof(v), h);
+		}
+		else h = fnv1a((const unsigned char*)&f, sizeof(f), h);
+	}
+	return hex16(h);
+}
+
+RecordedCheck checkRecorded(const std::string& fn_vstack)
+{
+	RecordedCheck c;
+	MetaDataTable head, parts;
+	{
+		std::lock_guard<std::mutex> guard(g_mutex);   // STAR files are read one at a time, as in getVStack
+		head.read(fn_vstack, "vstack");
+		parts.read(fn_vstack, "particles");
+	}
+	c.n = parts.numberOfObjects();
+	head.getValue(EMDL_VSTACK_FFTW, c.fftw, 0);
+	if (!parts.containsLabel(EMDL_VSTACK_PIXEL_CHECKSUM)) return c;
+
+	std::vector<MultidimArray<RFLOAT> > now;
+	computeParticles(fn_vstack, now);
+	const bool half = getVStack(fn_vstack)->recipe.float16;
+	for (long i = 0; i < c.n && i < (long)now.size(); i++)
+	{
+		std::string recorded;
+		if (!parts.getValue(EMDL_VSTACK_PIXEL_CHECKSUM, recorded, i)) continue;
+		c.recorded++;
+		if (recorded != particleChecksum(now[i], half)) c.differing++;
+	}
+	forget(fn_vstack);   // a check goes through many stacks and reads each once
+	return c;
+}
+
 void forget(const std::string& fn_vstack)
 {
 	std::lock_guard<std::mutex> guard(g_mutex);
@@ -2059,6 +2135,8 @@ void writePolishedDescriptor(const std::string& fn_vstack, const std::string& fn
 	head.setValue(EMDL_VSTACK_FLOAT16, r.float16);
 	head.setValue(EMDL_VSTACK_POLISH, ps.str());
 	head.setValue(EMDL_VSTACK_FRAME_WEIGHTS, weights);
+	const std::string fftw = relionFftwIdentity();
+	if (!fftw.empty()) head.setValue(EMDL_VSTACK_FFTW, fftw);
 	if (!ctf.empty())
 	{
 		head.setValue(EMDL_VSTACK_PREMULTIPLY_SIZE, r.s);
@@ -2243,8 +2321,11 @@ void writeDescriptor(const std::string& fn_vstack, const std::string& fn_mic,
                      const Recipe& r, const std::vector<std::pair<long, long> >& coords,
                      const std::vector<double>& psi,
                      const std::vector<double>& cx, const std::vector<double>& cy,
-                     const std::vector<double>& angle, const std::vector<ParticleCtf>& ctf)
+                     const std::vector<double>& angle, const std::vector<ParticleCtf>& ctf,
+                     const std::vector<std::string>& checksums)
 {
+	if (!checksums.empty() && checksums.size() != coords.size())
+		REPORT_ERROR("writeDescriptor: a checksum per particle (or none) is needed.");
 	if (r.premultiplied() && (ctf.size() != coords.size() || (r.premultiply_size != Recipe::PREMULTIPLY_AUTO && r.premultiply_size < r.extract_size) || r.ctf_angpix <= 0.))
 		REPORT_ERROR("writeDescriptor: a premultiplied virtual stack needs a CTF per particle, a premultiply box at least the extraction box and a pixel size.");
 	if (r.premultiplied() && (r.rectangular() || r.rotated))
@@ -2302,6 +2383,8 @@ void writeDescriptor(const std::string& fn_vstack, const std::string& fn_mic,
 		head.setValue(EMDL_VSTACK_CTF_INTACT_FIRST_PEAK, r.ctf_intact_first_peak);
 		head.setValue(EMDL_VSTACK_CTF_ANGPIX, exactString(r.ctf_angpix));
 	}
+	const std::string fftw = relionFftwIdentity();
+	if (!fftw.empty()) head.setValue(EMDL_VSTACK_FFTW, fftw);
 
 	MetaDataTable parts;
 	parts.setName("particles");
@@ -2318,6 +2401,7 @@ void writeDescriptor(const std::string& fn_vstack, const std::string& fn_mic,
 			parts.setValue(EMDL_VSTACK_ANGLE, exactString(angle[i]));
 		}
 		if (r.premultiplied()) parts.setValue(EMDL_VSTACK_CTF, ctfString(ctf[i]));
+		if (!checksums.empty()) parts.setValue(EMDL_VSTACK_PIXEL_CHECKSUM, checksums[i]);
 	}
 
 	// Written aside and renamed, so a reader never sees half a descriptor

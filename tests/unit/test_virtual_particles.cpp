@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <string>
 #include <thread>
@@ -644,6 +645,47 @@ TEST_CASE("square recipes are still written as version 1 descriptors", "[vpartic
 	}
 	CHECK(text.find("rlnVirtualRotated") == std::string::npos);
 	CHECK(text.find("rlnVirtualExtractSizeY") == std::string::npos);
+}
+
+TEST_CASE("recorded checksums tell whether particles still come out the same", "[vparticles]")
+{
+	for (int half = 0; half < 2; half++)
+	{
+		TempDir tmp;
+		const std::string mic = tmp.path() + "/mic.mrc", vs = tmp.path() + "/mic.vstack";
+		writeMicrograph(mic, Float);
+		vparticles::Recipe r = binnedRecipe();
+		r.float16 = (half == 1);
+		const std::vector<std::pair<long, long> > at = centres();
+		vparticles::writeDescriptor(vs, mic, r, at);
+		vparticles::RecordedCheck c = vparticles::checkRecorded(vs);
+		CHECK(c.n == (long)at.size());
+		CHECK(c.recorded == 0);
+		CHECK(c.fftw == relionFftwIdentity());
+
+		std::vector<MultidimArray<RFLOAT> > parts;
+		vparticles::computeParticles(vs, parts);
+		std::vector<std::string> sums;
+		for (size_t i = 0; i < parts.size(); i++) sums.push_back(vparticles::particleChecksum(parts[i], r.float16));
+		CHECK(sums[0] != sums[1]);
+		const std::vector<double> none;
+		const std::vector<vparticles::ParticleCtf> no_ctf;
+		vparticles::writeDescriptor(vs, mic, r, at, none, none, none, none, no_ctf, sums);
+		c = vparticles::checkRecorded(vs);
+		CHECK(c.recorded == (long)at.size());
+		CHECK(c.differing == 0);
+
+		// The smallest change of one pixel shows
+		MultidimArray<RFLOAT> p = parts[2];
+		const float v = (float)DIRECT_MULTIDIM_ELEM(p, 100);
+		DIRECT_MULTIDIM_ELEM(p, 100) = r.float16 ? half2float((float16)(float2half(v) ^ 1)) : std::nextafter(v, 9.f);
+		sums[2] = vparticles::particleChecksum(p, r.float16);
+		vparticles::writeDescriptor(vs, mic, r, at, none, none, none, none, no_ctf, sums);
+		CHECK(vparticles::checkRecorded(vs).differing == 1);
+
+		sums.pop_back();
+		CHECK_THROWS_AS(vparticles::writeDescriptor(vs, mic, r, at, none, none, none, none, no_ctf, sums), RelionError);
+	}
 }
 
 TEST_CASE("particles are ordered by micrograph, y and x, and ranks get whole micrographs", "[vparticles][order]")

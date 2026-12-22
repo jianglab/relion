@@ -153,6 +153,10 @@
 // RELION used to do this only in MKL builds; FFTW's own thread library does the same.
 // RELION_FFTW_THREADS=1 keeps all transforms single-threaded.
 void relionFftwInitThreads();
+// The FFTW library this process computes with, as one word: its version and the instruction sets it was
+// built with ("fftw-3.3.10-sse2-avx"), "+measure" with RELION_FFTW_PLANS=measure. Two libraries that differ in
+// it can round the last bits of a transform differently. "" if the library does not say.
+std::string relionFftwIdentity();
 void relionFftwPlanThreads(int nr_threads);
 // The calling thread makes its plans with this many FFTW threads whatever the planner currently has (0: off).
 // For a background thread that must plan as the foreground code would, while the foreground changes the count.

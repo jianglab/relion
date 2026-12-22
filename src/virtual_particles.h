@@ -161,6 +161,18 @@ bool isVirtualStackFile(const std::string& path);
 /// stack's float32 or float16 (polished particles are stored rounded already).
 void computeParticles(const std::string& fn_vstack, std::vector<MultidimArray<RFLOAT> >& out, bool round = true);
 
+/// Hash of a particle's pixels as a stack of its type (float16 or float32) holds them.
+std::string particleChecksum(const MultidimArray<RFLOAT>& particle, bool float16);
+
+/// A descriptor's particles computed now, against the checksums recorded when its stack was converted.
+struct RecordedCheck {
+	long n = 0;           ///< particles
+	long recorded = 0;    ///< ... that have a checksum
+	long differing = 0;   ///< ... whose pixels are no longer the same
+	std::string fftw;     ///< the FFTW library of the program that wrote the descriptor ("": not recorded)
+};
+RecordedCheck checkRecorded(const std::string& fn_vstack);
+
 /// Drop a descriptor from this process's memo (after it was renamed or replaced).
 void forget(const std::string& fn_vstack);
 
@@ -177,6 +189,8 @@ std::string micrographChecksum(const std::string& fn_mic);
 /// mask's orientation); otherwise it is empty.
 /// For rotated recipes `cx`, `cy` hold each particle's exact centre and `angle`
 /// the angle its box is turned by (degrees); otherwise they are empty.
+/// `checksums`, if not empty: particleChecksum() of each particle, for checkRecorded().
+/// The FFTW library of this process is recorded with the recipe.
 void writeDescriptor(const std::string& fn_vstack, const std::string& fn_mic,
                      const Recipe& recipe,
                      const std::vector<std::pair<long, long> >& centres,
@@ -184,7 +198,8 @@ void writeDescriptor(const std::string& fn_vstack, const std::string& fn_mic,
                      const std::vector<double>& cx = std::vector<double>(),
                      const std::vector<double>& cy = std::vector<double>(),
                      const std::vector<double>& angle = std::vector<double>(),
-                     const std::vector<ParticleCtf>& ctf = std::vector<ParticleCtf>());
+                     const std::vector<ParticleCtf>& ctf = std::vector<ParticleCtf>(),
+                     const std::vector<std::string>& checksums = std::vector<std::string>());
 
 /// Premultiplied virtual particles follow the CTF their particle STAR file gives
 /// now: ObservationModel::loadSafely hands every particle of a premultiplied
