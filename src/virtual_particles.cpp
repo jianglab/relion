@@ -2012,6 +2012,28 @@ void computeParticles(const std::string& fn_vstack, std::vector<MultidimArray<RF
 		extractIndex(m.get(), *v, order[k], out[order[k]], NULL, round);
 }
 
+/// Written aside and renamed, so a reader never sees half a descriptor.
+static void writeTables(const std::string& fn_vstack, MetaDataTable& head, MetaDataTable& parts)
+{
+	const std::string tmp = fn_vstack + ".tmp." + integerToString(getpid());
+	bool ok;
+	{
+		std::ofstream fh(tmp.c_str());
+		if (!fh) REPORT_ERROR("Cannot write virtual particle stack " + fn_vstack);
+		fh << DESCRIPTOR_MAGIC;
+		head.write(fh);
+		parts.write(fh);
+		fh.close();
+		ok = !fh.fail();   // a full disk must not leave a cut descriptor in place of a whole one
+	}
+	if (!ok || rename(tmp.c_str(), fn_vstack.c_str()) != 0)
+	{
+		const std::string why = strerror(errno);
+		unlink(tmp.c_str());
+		REPORT_ERROR("Cannot write virtual particle stack " + fn_vstack + ": " + why);
+	}
+}
+
 std::string particleChecksum(const MultidimArray<RFLOAT>& particle, bool half)
 {
 	uint64_t h = 1469598103934665603ULL;
@@ -2053,6 +2075,36 @@ RecordedCheck checkRecorded(const std::string& fn_vstack)
 	}
 	forget(fn_vstack);   // a check goes through many stacks and reads each once
 	return c;
+}
+
+bool addChecksums(const std::string& fn_vstack)
+{
+	MetaDataTable head, parts;
+	{
+		std::lock_guard<std::mutex> guard(g_mutex);
+		head.read(fn_vstack, "vstack");
+		parts.read(fn_vstack, "particles");
+	}
+	if (parts.containsLabel(EMDL_VSTACK_PIXEL_CHECKSUM)) return false;
+	std::string made_with;
+	const std::string fftw = relionFftwIdentity();
+	if (head.getValue(EMDL_VSTACK_FFTW, made_with, 0) && made_with != fftw)
+		REPORT_ERROR("made with the FFTW library " + made_with + ", and this program uses " + (fftw.empty() ? "an unknown one" : fftw));
+
+	std::vector<MultidimArray<RFLOAT> > now;
+	computeParticles(fn_vstack, now);
+	const bool half = getVStack(fn_vstack)->recipe.float16;
+	if ((long)now.size() != (long)parts.numberOfObjects())
+		REPORT_ERROR("computed " + integerToString(now.size()) + " particles for " + integerToString(parts.numberOfObjects()) + " listed");
+	std::vector<std::string> checksums(now.size());
+	for (size_t i = 0; i < now.size(); i++) checksums[i] = particleChecksum(now[i], half);
+
+	std::lock_guard<std::mutex> guard(g_mutex);   // one thread at a time in the STAR code
+	if (!fftw.empty()) head.setValue(EMDL_VSTACK_FFTW, fftw, 0);
+	for (size_t i = 0; i < checksums.size(); i++) parts.setValue(EMDL_VSTACK_PIXEL_CHECKSUM, checksums[i], i);
+	writeTables(fn_vstack, head, parts);
+	g_vstacks.erase(fn_vstack);
+	return true;
 }
 
 void forget(const std::string& fn_vstack)
@@ -2163,16 +2215,7 @@ void writePolishedDescriptor(const std::string& fn_vstack, const std::string& fn
 		if (!windows.empty()) parts.setValue(EMDL_VSTACK_PREMULTIPLY_SIZE, windows[i]);
 	}
 
-	const std::string tmp = fn_vstack + ".tmp." + integerToString(getpid());
-	{
-		std::ofstream fh(tmp.c_str());
-		if (!fh) REPORT_ERROR("Cannot write virtual particle stack " + fn_vstack);
-		fh << DESCRIPTOR_MAGIC;
-		head.write(fh);
-		parts.write(fh);
-	}
-	if (rename(tmp.c_str(), fn_vstack.c_str()) != 0)
-		REPORT_ERROR("Cannot write virtual particle stack " + fn_vstack + ": " + std::string(strerror(errno)));
+	writeTables(fn_vstack, head, parts);
 
 	std::lock_guard<std::mutex> guard(g_mutex);
 	g_vstacks.erase(fn_vstack);
@@ -2404,17 +2447,7 @@ void writeDescriptor(const std::string& fn_vstack, const std::string& fn_mic,
 		if (!checksums.empty()) parts.setValue(EMDL_VSTACK_PIXEL_CHECKSUM, checksums[i]);
 	}
 
-	// Written aside and renamed, so a reader never sees half a descriptor
-	const std::string tmp = fn_vstack + ".tmp." + integerToString(getpid());
-	{
-		std::ofstream fh(tmp.c_str());
-		if (!fh) REPORT_ERROR("Cannot write virtual particle stack " + fn_vstack);
-		fh << DESCRIPTOR_MAGIC;
-		head.write(fh);
-		parts.write(fh);
-	}
-	if (rename(tmp.c_str(), fn_vstack.c_str()) != 0)
-		REPORT_ERROR("Cannot write virtual particle stack " + fn_vstack + ": " + std::string(strerror(errno)));
+	writeTables(fn_vstack, head, parts);
 
 	// A rewritten descriptor must not be served from this process's memo
 	std::lock_guard<std::mutex> guard(g_mutex);

@@ -173,6 +173,12 @@ struct RecordedCheck {
 };
 RecordedCheck checkRecorded(const std::string& fn_vstack);
 
+/// Add to a descriptor written before they were recorded the checksums of its particles as they come out now,
+/// and the FFTW library of this process; nothing else in it changes. Returns false, and leaves it alone, if it
+/// has checksums. An error if it names another FFTW library than this process uses: its particles were made
+/// with that one.
+bool addChecksums(const std::string& fn_vstack);
+
 /// Drop a descriptor from this process's memo (after it was renamed or replaced).
 void forget(const std::string& fn_vstack);
 

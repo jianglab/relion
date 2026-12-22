@@ -395,6 +395,13 @@ often over a terabyte per project. `relion_stacks_to_virtual` reclaims that:
   `--job`, `--sample` and `--j` work as in a dry run). Run it after a new
   build, FFTW or cluster. Stacks converted before the hashes existed, and
   virtual stacks written by `relion_preprocess` or Polish, have none.
+- **Stacks converted earlier.** `--record_checksums` adds the FFTW library and
+  the hashes to converted stacks that lack them, and changes nothing else in
+  them. The hashes are of the particles as computed now: they are those of the
+  stacks that were replaced only if the FFTW library is still the one used for
+  the conversion, so run it before that changes. A line in
+  `virtual_conversion.log` says they were added later. A stack that names
+  another FFTW library, or is a symbolic link, is left as it is.
 - **Truncated centres.** Upstream `relion_preprocess` cuts each box around the
   truncated coordinate, this one around the rounded coordinate, so a particle
   whose coordinate has a fraction of .5 or more sits one pixel apart in the

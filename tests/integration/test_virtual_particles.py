@@ -640,6 +640,56 @@ def test_conversion_records_fftw_and_checksums(relion_bin, project):
     assert r.returncode != 0 and "not both" in r.stdout + r.stderr
 
 
+def test_recording_checksums_in_stacks_converted_earlier(relion_bin, project):
+    options = ["--coord_list", "coords.star", "--extract_size", "64", "--scale", "48", "--norm", "--bg_radius", "18"]
+    extract_job(relion_bin, project, "job034", options)
+    extract(relion_bin, project, "Extract/job035", options, virtual=True)
+    convert(relion_bin, project, "--convert")
+    stacks = stack_files(project, "job034")
+    fftw = recorded_fftw(stacks[0])
+    new = {p: p.read_text() for p in stacks}
+    extracted = {p: p.read_text() for p in (project / "Extract/job035").rglob("*.vstack")}
+    for p in stacks:
+        edit_descriptor(p, without_records)
+    log = project / "Extract/job034/virtual_conversion.log"
+    log_before = log.read_text()
+
+    # The descriptors a conversion writes today; ones that were never real stacks are not touched
+    out = convert(relion_bin, project, "--record_checksums")
+    assert f"converted stacks {len(stacks)}: recorded in {len(stacks)}, 0 had checksums" in out, out
+    assert {p: p.read_text() for p in stacks} == new
+    assert {p: p.read_text() for p in extracted} == extracted
+    assert log.read_text().startswith(log_before)
+    assert f"{fftw}; checksums recorded in {len(stacks)} stacks converted earlier" in log.read_text()
+    assert f"{len(stacks)} unchanged" in convert(relion_bin, project, "--check_converted")
+
+    # Nothing left to do; and nothing is written
+    log_before = log.read_text()
+    assert f"recorded in 0, {len(stacks)} had checksums" in convert(relion_bin, project, "--record_checksums")
+    assert {p: p.read_text() for p in stacks} == new and log.read_text() == log_before
+
+    # Made with another library, or a link: left as it is, and the others go on
+    edit_descriptor(stacks[0], lambda t: without_records(t).replace(
+        "_rlnVirtualFloat16", "_rlnVirtualFftw   fftw-3.3.8-other\n_rlnVirtualFloat16"))
+    other = stacks[0].read_text()
+    edit_descriptor(stacks[1], without_records)
+    out = convert(relion_bin, project, "--record_checksums")
+    assert "left as it is: made with the FFTW library fftw-3.3.8-other" in out, out
+    assert "recorded in 1, 0 had checksums, 1 left as they are" in out, out
+    assert stacks[0].read_text() == other and stacks[1].read_text() == new[stacks[1]]
+
+    edit_descriptor(stacks[1], without_records)
+    real = stacks[1].with_name("elsewhere.star")
+    stacks[1].rename(real)
+    stacks[1].symlink_to(real.name)
+    out = convert(relion_bin, project, "--record_checksums")
+    assert "left as it is: a symbolic link" in out and stacks[1].is_symlink(), out
+
+    for extra, env in ((["--convert"], None), (["--sample", "1"], None), ([], {"RELION_FFTW_PLANS": "measure"})):
+        r = run(relion_bin, project, ["relion_stacks_to_virtual", "--record_checksums"] + extra, env_extra=env)
+        assert r.returncode != 0 and "--record_checksums" in r.stdout + r.stderr
+
+
 def test_another_fftw_library_is_pointed_out_once(relion_bin, project):
     scaled = extract(relion_bin, project, "Extract/job032", ["--coord_list", "coords.star", "--extract_size", "64",
                      "--scale", "48", "--norm", "--bg_radius", "18"], virtual=True)
