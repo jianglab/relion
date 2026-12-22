@@ -2882,6 +2882,7 @@ void JobWindow::initialiseAutorefineWindow()
 	place("do_zero_mask", TOGGLE_DEACTIVATE);
 	place("tau_fudge");
 	place("do_align_halves");
+	place("do_halves_by_micrograph", TOGGLE_DEACTIVATE);
 	place("low_resol_join_halves");
 	// Add a little spacer
 	current_y += STEPY/2;

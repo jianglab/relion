@@ -949,7 +949,7 @@ void MlOptimiserMpi::initialiseWorkLoad()
 	// Split the data into two random halves
 	if (do_split_random_halves)
 	{
-		mydata.divideParticlesInRandomHalves(random_seed, do_helical_refine);
+		mydata.divideParticlesInRandomHalves(random_seed, do_helical_refine, do_halves_by_micrograph, verb);
 	}
 
 	// Set the number of particles per group, but only Leader has full data.star in memory!

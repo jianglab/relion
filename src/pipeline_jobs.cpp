@@ -6298,6 +6298,10 @@ Too small values yield too-low resolution structures; too high values result in 
 	joboptions["low_resol_join_halves"] = JobOption("Lowres join halves (A):", 40, 0, 100, 1, "Resolution (in Angstrom) up to which the two random \
 half-reconstructions will not be independent, to prevent diverging orientations. Set to 0 to disable joining of low-resolution data.");
 	joboptions["do_align_halves"] = JobOption("Align half-maps to each other?", true, "If set to Yes, at every iteration the two half-maps will be rotationally and translationally aligned to each other. This prevents the two half-maps from diverging orientation at all resolutions.");
+	joboptions["do_halves_by_micrograph"] = JobOption("Split half-sets by micrograph?", false, std::string("If set to Yes, all particles from the same ") + (is_tomo ? "tomogram" : "micrograph") + " go to the same random half-set, so that the two half-maps share no micrographs. \
+Whole micrographs are divided at random such that the numbers of particles in the two half-sets are as equal as possible. For helices, all filaments of a micrograph stay together. \
+If set to No, the half-sets are divided by particle, or by filament for helices.\n\n \
+If the input STAR file already has half-sets (rlnRandomSubset), e.g. from an earlier refinement, they are kept if they share no micrographs; otherwise they are replaced by new ones, with a warning in run.err. A continued run always keeps its half-sets.");
 
 	joboptions["sampling"] = JobOption("Initial angular sampling:", job_sampling_options, 2, "There are only a few discrete \
 angular samplings possible because we use the HealPix library to generate the sampling of the first two Euler angles on the sphere. \
@@ -6469,6 +6473,8 @@ bool RelionJob::getCommandsAutorefineJob(std::string &outputname, std::vector<st
 	if (!is_continue)
 	{
 		command += " --auto_refine --split_random_halves";
+		if (joboptions["do_halves_by_micrograph"].getBoolean())
+			command += " --halves_by_micrograph";
 
 
         if (is_tomo)

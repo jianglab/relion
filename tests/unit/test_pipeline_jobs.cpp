@@ -246,6 +246,38 @@ TEST_CASE("Refine3D: align-halves checkbox emits a flag either way",
 	REQUIRE(command.find(" --dont_align_halves ") != std::string::npos);
 }
 
+TEST_CASE("Refine3D: half-sets by micrograph is off by default and only passed to new runs",
+          "[pipeline][refine3d]")
+{
+	RelionJob job;
+	job.clear();
+	job.initialise(PROC_3DAUTO);
+	job.label = get_proc_label(job.type);
+	job.joboptions["fn_img"].setString("particles.star");
+	job.joboptions["fn_ref"].setString("ref.mrc");
+	job.joboptions["nr_mpi"].setString("3");
+	job.joboptions["nr_threads"].setString("1");
+	job.joboptions["do_queue"].setString("No");
+	job.joboptions["scratch_dir"].setString("");
+	REQUIRE(job.joboptions.find("do_halves_by_micrograph") != job.joboptions.end());
+
+	std::string command;
+	REQUIRE(generateCommand(job, command));
+	REQUIRE(command.find("--halves_by_micrograph") == std::string::npos);
+
+	job.joboptions["do_halves_by_micrograph"].setString("Yes");
+	command.clear();
+	REQUIRE(generateCommand(job, command));
+	REQUIRE(command.find(" --split_random_halves --halves_by_micrograph ") != std::string::npos);
+
+	// The half-sets of a continued run are in its data.star
+	job.is_continue = true;
+	job.joboptions["fn_cont"].setString("Refine3D/job001/run_it005_optimiser.star");
+	command.clear();
+	REQUIRE(generateCommand(job, command));
+	REQUIRE(command.find("--halves_by_micrograph") == std::string::npos);
+}
+
 TEST_CASE("Class3D and Refine3D: the unmasked-maps checkbox is on by default and adds --write_unmasked_maps, also in a continuation",
           "[pipeline][class3d][refine3d]")
 {

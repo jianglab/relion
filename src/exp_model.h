@@ -379,7 +379,17 @@ public:
 	long int addGroup(std::string mic_name, int optics_group);
 
 	// for separate refinement of random halves of the data
-	void divideParticlesInRandomHalves(int seed, bool do_helical_refine = false);
+	// by_micrograph: no micrograph (or tomogram) has particles in both halves, and the halves are as equal in size as
+	// whole micrographs allow. Subsets already in the STAR file are kept if they satisfy the former, else made anew.
+	void divideParticlesInRandomHalves(int seed, bool do_helical_refine = false, bool by_micrograph = false, int verb = 0);
+
+	// Name that identifies the micrograph (or tomogram) of a particle, without the Type/jobNNN/ of a pipeline file name:
+	// the same micrograph may have been processed in several jobs
+	std::string getMicrographKey(long int part_id);
+
+	// Randomly divide items (micrographs with their numbers of particles) into two sets (1 or 2) with the smallest
+	// possible difference between their total counts. The result depends only on counts and seed.
+	static std::vector<int> balancedRandomHalves(const std::vector<long int> &counts, int seed);
 
 	// Randomise the order of the particles
 	void randomiseParticlesOrder(int seed, bool do_split_random_halves = false, int subsets_size = -1);

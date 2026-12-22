@@ -68,6 +68,7 @@ set(RELION_UNIT_TEST_SOURCES
     test_slurm_script.cpp
     test_async_serial.cpp
     test_particle_order.cpp
+    test_halves_by_micrograph.cpp
     test_async_file_writer.cpp
     test_helix_symmetry_parallel.cpp
     test_fftw_plans.cpp
@@ -122,7 +123,7 @@ add_test(
 )
 
 # Also register per-tag test groups so individual suites can be filtered
-foreach(tag ctf fftw nufft metadata mda matrix2d zernike anisomag aberrations ewald backprojector ewald_ctf_weight finufft_projector cryosparc alignmap pipeline select2d consensus filament prefetch ml_optimiser cleanup vparticles rectangular fused cache parhint slurm particle_order fftw_plans bulk_threads helix_symmetry helix_coords gpu_reconstruct gpu_switch pinned_pool gpu_signif_select pair_list lazy_cache rank_launcher gp_motion_fit mem_tiff)
+foreach(tag ctf fftw nufft metadata mda matrix2d zernike anisomag aberrations ewald backprojector ewald_ctf_weight finufft_projector cryosparc alignmap pipeline select2d consensus filament prefetch ml_optimiser cleanup vparticles rectangular fused cache parhint slurm particle_order halves_by_micrograph fftw_plans bulk_threads helix_symmetry helix_coords gpu_reconstruct gpu_switch pinned_pool gpu_signif_select pair_list lazy_cache rank_launcher gp_motion_fit mem_tiff)
     add_test(
         NAME unit_${tag}
         COMMAND relion_unit_tests [${tag}]

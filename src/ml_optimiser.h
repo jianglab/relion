@@ -203,6 +203,9 @@ public:
 	// Flag whether to split data from the beginning into two random halves
 	bool do_split_random_halves;
 
+	// Never put particles from the same micrograph (or tomogram) in both random halves
+	bool do_halves_by_micrograph;
+
 	// Debug flag to process 1 half when doing do_split_random_halves, without using MPI
 	int debug_split_random_half;
 
@@ -1188,6 +1191,7 @@ public:
             max_coarse_size(0),
             autosampling_hporder_local_searches(0),
             do_split_random_halves(0),
+            do_halves_by_micrograph(0),
             my_halfset(-1),
             debug_split_random_half(0),
             random_seed(0),

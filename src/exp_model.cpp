@@ -284,8 +284,94 @@ long int Experiment::addGroup(std::string group_name, int _optics_group)
 	return group.id;
 }
 
-void Experiment::divideParticlesInRandomHalves(int seed, bool do_helical_refine)
+std::string Experiment::getMicrographKey(long int part_id)
 {
+	FileName fn_pre, fn_jobnr, fn_post;
+	const FileName mic_name = getMicrographName(part_id);
+	if (mic_name == "")
+		REPORT_ERROR("ERROR: cannot divide the half-sets by micrograph: particle " + integerToString(part_id + 1) + " has no "
+				+ ((is_3D || is_tomo) ? "rlnTomoName." : "rlnMicrographName."));
+	decomposePipelineFileName(mic_name, fn_pre, fn_jobnr, fn_post);
+	return (fn_post == "") ? mic_name : fn_post;
+}
+
+std::vector<int> Experiment::balancedRandomHalves(const std::vector<long int> &counts, int seed)
+{
+	const long int n = counts.size();
+	long int total = 0;
+	for (long int i = 0; i < n; i++) total += counts[i];
+
+	// Own shuffle of a fixed generator: every MPI rank must get the same division, whatever its standard library,
+	// and the global random number generator is left alone
+	std::vector<long int> order(n);
+	for (long int i = 0; i < n; i++) order[i] = i;
+	std::mt19937 rng((unsigned int) seed);
+	for (long int i = n - 1; i > 0; i--)
+		std::swap(order[i], order[rng() % (unsigned long int)(i + 1)]);
+
+	// Subset sum: which totals up to half of the particles can be made from the items so far, taken in random order?
+	// first[s] is the item with which total s was first made. The rest of that total, s - counts[first[s]], was made
+	// from earlier items only, so following first[] back gives a set that uses each item at most once.
+	// The search stops as soon as half of the particles is reached, which takes about the first half of the shuffled
+	// items: set 1 is that random half, except for the few items left out to make the numbers match.
+	const long int target = total / 2;
+	const long int nr_words = target / 64 + 1;
+	std::vector<unsigned long long> reachable(nr_words, 0ULL);
+	std::vector<int> first(nr_words * 64, -1);
+	reachable[0] = 1ULL;
+	long int sum = 0;
+	for (long int i = 0; i < n && !((reachable[target / 64] >> (target % 64)) & 1ULL); i++)
+	{
+		const long int count = counts[order[i]];
+		if (count <= 0) continue;
+		sum += count;
+		const long int shift_words = count / 64;
+		const int shift_bits = count % 64;
+		// Downwards, so that the words read do not contain this item yet
+		for (long int k = XMIPP_MIN(sum / 64, nr_words - 1); k >= shift_words; k--)
+		{
+			unsigned long long fresh = reachable[k - shift_words] << shift_bits;
+			if (shift_bits > 0 && k > shift_words)
+				fresh |= reachable[k - shift_words - 1] >> (64 - shift_bits);
+			fresh &= ~reachable[k];
+			reachable[k] |= fresh;
+			for (; fresh != 0ULL; fresh &= fresh - 1ULL)
+				first[k * 64 + __builtin_ctzll(fresh)] = i;
+		}
+	}
+
+	long int s = target;
+	while (!((reachable[s / 64] >> (s % 64)) & 1ULL)) s--; // 0 can always be made
+
+	std::vector<int> halves(n, 2);
+	while (s > 0)
+	{
+		const long int item = order[first[s]];
+		halves[item] = 1;
+		s -= counts[item];
+	}
+	return halves;
+}
+
+void Experiment::divideParticlesInRandomHalves(int seed, bool do_helical_refine, bool by_micrograph, int verb)
+{
+	const std::string mics = (is_3D || is_tomo) ? "tomograms" : "micrographs";
+	std::vector<long int> particle_mic, mic_count; // micrograph of each particle, number of particles of each micrograph
+	if (by_micrograph)
+	{
+		std::map<std::string, long int> mic_index;
+		particle_mic.resize(particles.size());
+		for (long int part_id = 0; part_id < particles.size(); part_id++)
+		{
+			const long int mic = mic_index.insert(std::make_pair(getMicrographKey(part_id), (long int) mic_index.size())).first->second;
+			if (mic == mic_count.size()) mic_count.push_back(0);
+			mic_count[mic]++;
+			particle_mic[part_id] = mic;
+		}
+		if (mic_count.size() < 2)
+			REPORT_ERROR("ERROR: dividing the half-sets by micrograph (--halves_by_micrograph) needs particles from at least two " + mics + ".");
+	}
+
 	// Only do this if the random_subset of all original_particles is zero
 	bool all_are_zero = true;
 	bool some_are_zero = false;
@@ -312,11 +398,39 @@ void Experiment::divideParticlesInRandomHalves(int seed, bool do_helical_refine)
 			REPORT_ERROR("ERROR Experiment::divideParticlesInRandomHalves: some random subset values are zero and others are not. They should all be zero, or all bigger than zero!");
 	}
 
+	if (by_micrograph && !all_are_zero)
+	{
+		// Half-sets from the STAR file (e.g. of an earlier refinement): are there micrographs with particles in both?
+		std::vector<int> mic_subsets(mic_count.size(), 0);
+		for (long int part_id = 0; part_id < particles.size(); part_id++)
+			mic_subsets[particle_mic[part_id]] |= particles[part_id].random_subset;
+		const long int nr_shared = std::count(mic_subsets.begin(), mic_subsets.end(), 3);
+		if (nr_shared > 0)
+		{
+			if (verb > 0)
+				std::cerr << " WARNING: " << nr_shared << " of " << mic_count.size() << " " << mics
+				          << " have particles in both half-sets (rlnRandomSubset) of the input STAR file. Because of --halves_by_micrograph,"
+				          << " these half-sets are ignored and new ones are made. Orientations from the earlier refinement"
+				          << " are then not independent between the new half-sets: prefer global angular searches from a low-pass filtered reference." << std::endl;
+			all_are_zero = true;
+			nr_particles_subset1 = nr_particles_subset2 = 0;
+		}
+		else if (verb > 0)
+			std::cout << " Keeping the half-sets (rlnRandomSubset) of the input STAR file: they do not share any " << mics << "." << std::endl;
+	}
+
 	if (all_are_zero)
 	{
 		// Only randomise them if the random_subset values were not read in from the STAR file
 		srand(seed);
-		if (do_helical_refine)
+		if (by_micrograph)
+		{
+			// Also for helices: all filaments of a micrograph go to the same half
+			const std::vector<int> halves = balancedRandomHalves(mic_count, seed);
+			for (long int part_id = 0; part_id < particles.size(); part_id++)
+				particles[part_id].random_subset = halves[particle_mic[part_id]];
+		}
+		else if (do_helical_refine)
 		{
 			std::string mic_name, img_name;
 			int nr_swaps, nr_segments_subset1, nr_segments_subset2, helical_tube_id;
@@ -424,6 +538,23 @@ void Experiment::divideParticlesInRandomHalves(int seed, bool do_helical_refine)
 
 	if (nr_particles_subset2 == 0 || nr_particles_subset1 == 0)
 		REPORT_ERROR("ERROR: one of your half sets has no segments. Is rlnRandomSubset set to 1 or 2 in your particles STAR file? Or in case you're doing helical, half-sets are always per-filament, so provide at least 2 filaments.");
+
+	if (by_micrograph && verb > 0)
+	{
+		long int nr_mics[2] = {0, 0};
+		std::vector<bool> seen(mic_count.size(), false);
+		for (long int part_id = 0; part_id < particles.size(); part_id++)
+		{
+			if (seen[particle_mic[part_id]]) continue;
+			seen[particle_mic[part_id]] = true;
+			nr_mics[particles[part_id].random_subset - 1]++;
+		}
+		const long int diff = std::abs(nr_particles_subset1 - nr_particles_subset2);
+		std::cout << " Half-sets by micrograph: " << nr_particles_subset1 << " particles from " << nr_mics[0] << " " << mics << " and "
+		          << nr_particles_subset2 << " particles from " << nr_mics[1] << " " << mics << " (difference: " << diff << " particles)" << std::endl;
+		if (diff > 0.1 * particles.size())
+			std::cerr << " WARNING: the half-sets differ by more than 10% of the particles." << std::endl;
+	}
 
 	std::stable_sort(sorted_idx.begin(), sorted_idx.end(), compareRandomSubsetParticles(particles));
 

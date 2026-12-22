@@ -899,6 +899,7 @@ void MlOptimiser::parseInitial(int argc, char **argv)
     fn_tau = parser.getOption("--tau", "STAR file with input tau2-spectrum (to be kept constant)", "None");
     fn_local_symmetry = parser.getOption("--local_symmetry", "Local symmetry description file containing list of masks and their operators", "None");
     do_split_random_halves = parser.checkOption("--split_random_halves", "Refine two random halves of the data completely separately");
+    do_halves_by_micrograph = parser.checkOption("--halves_by_micrograph", "With --split_random_halves: never put particles from the same micrograph (or tomogram) in both halves, and make the halves as equal in size as whole micrographs allow");
     low_resol_join_halves = textToFloat(parser.getOption("--low_resol_join_halves", "Resolution (in Angstrom) up to which the two random half-reconstructions will not be independent to prevent diverging orientations","-1"));
     do_center_classes = parser.checkOption("--center_classes", "Re-center classes based on their center-of-mass?");
     if (parser.checkOption("--dont_center_classes", "Do not re-center classes based on their center-of-mass"))
@@ -2750,6 +2751,9 @@ void MlOptimiser::initialiseGeneral(int rank)
     if (mymodel.nr_classes > 1 && do_split_random_halves)
         REPORT_ERROR("ERROR: One cannot use --split_random_halves with more than 1 reference... You could first classify, and then refine each class separately using --random_halves.");
 
+    if (do_halves_by_micrograph && !do_split_random_halves)
+        REPORT_ERROR("ERROR: --halves_by_micrograph only works together with --split_random_halves");
+
     if (do_join_random_halves && !do_split_random_halves)
         REPORT_ERROR("ERROR: cannot join random halves because they were not split in the previous run");
 
@@ -3399,7 +3403,7 @@ void MlOptimiser::initialiseWorkLoad()
     {
 
         // Split the data into two random halves
-        mydata.divideParticlesInRandomHalves(random_seed, do_helical_refine);
+        mydata.divideParticlesInRandomHalves(random_seed, do_helical_refine, do_halves_by_micrograph, verb);
         // rank=0 will work on subset 2, because rank%2==0
         my_halfset = debug_split_random_half;
 
