@@ -419,8 +419,10 @@ public:
 		return sqrt(variance(array));
 	}
 
+	// The random numbers are all drawn first; the threads then draw the blobs, each its own rows (2D) or
+	// slices (3D). Every pixel adds the blobs in their order: the result does not depend on nr_threads.
 	template<typename T>
-	static void make_blobs_2d(MultidimArray<T> &box, MultidimArray<T> &amp_box, unsigned nr_blobs, T diameter, bool helical)
+	static void make_blobs_2d(MultidimArray<T> &box, MultidimArray<T> &amp_box, unsigned nr_blobs, T diameter, bool helical, int nr_threads = 1)
 	{
 		std::vector<T> blobs_x(nr_blobs), blobs_y(nr_blobs), blobs_amp(nr_blobs, 0);
 		box.resize(amp_box);
@@ -442,9 +444,10 @@ public:
 		}
 
 		T sigma_inv = 10. / diameter;
-		for (int i = 0; i < nr_blobs; i ++)
-			if (blobs_amp[i] > 0)
-				for (int y = 0; y < box.ydim; y ++)
+		#pragma omp parallel for num_threads(nr_threads) if(nr_threads > 1)
+		for (int y = 0; y < box.ydim; y ++)
+			for (int i = 0; i < nr_blobs; i ++)
+				if (blobs_amp[i] > 0)
 					for (int x = 0; x < box.xdim; x ++)
 					{
 						T xp = (x-blobs_x[i]) * sigma_inv;
@@ -454,7 +457,7 @@ public:
 	}
 
 	template<typename T>
-	static void make_blobs_3d(MultidimArray<T> &box, MultidimArray<T> &amp_box, unsigned nr_blobs, T diameter, bool helical)
+	static void make_blobs_3d(MultidimArray<T> &box, MultidimArray<T> &amp_box, unsigned nr_blobs, T diameter, bool helical, int nr_threads = 1)
 	{
 		std::vector<T> blobs_x(nr_blobs), blobs_y(nr_blobs), blobs_z(nr_blobs), blobs_amp(nr_blobs);
 		box.resize(amp_box);
@@ -484,10 +487,11 @@ public:
 
 		T span = diameter/3.;
 		T sigma_inv = 10./diameter;
-		for (int i = 0; i < nr_blobs; i ++)
-			if (blobs_amp[i] > 0)
-				for (int z = XMIPP_MAX(0, blobs_z[i]-span);
-					z < XMIPP_MIN(box.zdim, blobs_z[i]+span); z ++)
+		#pragma omp parallel for num_threads(nr_threads) if(nr_threads > 1) schedule(dynamic, 4)
+		for (int z = 0; z < box.zdim; z ++)
+			for (int i = 0; i < nr_blobs; i ++)
+				if (blobs_amp[i] > 0 && z >= (int) XMIPP_MAX(0, blobs_z[i]-span)
+				                     && z < XMIPP_MIN(box.zdim, blobs_z[i]+span))
 					for (int y = XMIPP_MAX(0, blobs_y[i]-span);
 						y < XMIPP_MIN(box.ydim, blobs_y[i]+span); y ++)
 						for (int x = XMIPP_MAX(0, blobs_x[i]-span);

@@ -191,7 +191,10 @@ public:
                 }
 				for (RFLOAT z_pos = z_start; z_pos <= z_stop; z_pos += z_step)
 				{
-					if (fabs(z_pos) > 0.01)
+					DFo.addObject();
+					DFo.setObject(DFi.getObject());
+					// z_pos = 0 is the particle itself: its line is copied as it is
+					if (fabs(z_pos) > 1e-6)
 					{
 						// Translation along the X-axis in the rotated image is along the helical axis in 3D.
 						// Tilted images shift less: sin(tilt)
@@ -199,8 +202,6 @@ public:
 						xp = x + COSD(-psi) * xxt;
 						yp = y + SIND(-psi) * xxt;
 						rotp = rot - z_pos * twist;
-						DFo.addObject();
-						DFo.setObject(DFi.getObject());
 						DFo.setValue(EMDL_ORIENT_ROT, rotp);
 						DFo.setValue(EMDL_ORIENT_ORIGIN_X_ANGSTROM, xp);
 						DFo.setValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, yp);

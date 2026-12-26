@@ -343,6 +343,13 @@ public:
                                         int current_size = -1, int nr_threads = 1, bool do_gridding = true, bool do_heavy = true,
 	                                int min_ires = -1, const MultidimArray<RFLOAT> *fourier_mask = NULL, bool do_gpu = false);
 
+	/* The CPU's transform of a 3D map in computeFourierTransformMap(): fills `data` (already sized and zeroed)
+	 * and the sums for the power spectrum with what padding the map to N^3, transforming it and copying the sphere
+	 * of max_r2 would give, up to rounding, without ever holding the padded map or its transform. */
+	void prunedTransform(const MultidimArray<RFLOAT> &vol, long int N, long int max_r2, long int min_r2, RFLOAT normfft,
+	                     const MultidimArray<RFLOAT> *fourier_mask, MultidimArray<RFLOAT> &power_spectrum,
+	                     MultidimArray<RFLOAT> &counter);
+
 	/* RAII scope caching the GPU semaphore lock, scratch allocator, and cuFFT plan
 	 * across consecutive computeFourierTransformMap(..., do_gpu = true) calls on the same thread. */
 	class ScopedGpuTransformCache

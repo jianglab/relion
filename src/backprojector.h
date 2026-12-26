@@ -408,6 +408,11 @@ public:
 	 */
 	void windowToOridimRealSpace(FourierTransformer &transformer, MultidimArray<RFLOAT> &Mout, bool printTimes = false);
 
+	/* The central ori_size^3 voxels of the inverse transform of a 3D Fin (FFTW order, any size) at the size N^3 of the padded
+	 * map, divided by normfft: what windowing Fin to N, CenterFFTbySign, the inverse transform and the window give, up
+	 * to rounding, without holding the padded map or its transform. Fin is used as work space. */
+	void prunedInverse(MultidimArray<Complex> &Fin, long int N, RFLOAT normfft, MultidimArray<RFLOAT> &Mout);
+
 	/*
 	 * The same, but without the spherical cropping and thus invertible
 	 */

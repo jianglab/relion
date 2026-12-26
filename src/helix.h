@@ -100,7 +100,8 @@ bool localSearchHelicalSymmetry(
 		RFLOAT twist_inistep_deg,
 		RFLOAT& twist_refined_deg,
 		std::ostream* o_ptr = NULL,
-		bool ellipsoid_mask = false); // cuboid references: an ellipsoid along the box (BoxEllipse) in place of the sphere
+		bool ellipsoid_mask = false, // cuboid references: an ellipsoid along the box (BoxEllipse) in place of the sphere
+		int threads = 0); // 0: as many as OpenMP allows
 
 RFLOAT getHelicalSigma2Rot(
 		RFLOAT helical_rise_Angst,

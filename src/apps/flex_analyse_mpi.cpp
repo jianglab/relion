@@ -46,9 +46,13 @@ int main(int argc, char *argv[])
 	catch (RelionError XE)
 	{
 		std::cerr << XE;
+		// the other ranks would wait at the next barrier for ever
+		MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_FAILURE);
 		return RELION_EXIT_FAILURE;
 	}
 
-        MPI_Barrier(MPI_COMM_WORLD);
+	MPI_Barrier(MPI_COMM_WORLD);
+	MPI_Finalize();
+
 	return RELION_EXIT_SUCCESS;
 }

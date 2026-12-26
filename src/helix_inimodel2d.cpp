@@ -871,13 +871,15 @@ void HelixAligner::expectationOneParticleNoFFT(long int ipart)
 	psi = ori_psis[ipart] + psis[best_k_rot];
 	yoff = ori_yoffs[ipart] + best_i_offset * down_angpix;
 
-	MD.setValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, yoff, ipart);
-	MD.setValue(EMDL_ORIENT_PSI, psi, ipart);
-
 	// Now add the image to that class reference
 	// To ensure continuity in the reference: smear out every image along X
 	#pragma omp critical
 	{
+		// Also one thread at a time: without these columns in the input (e.g. class averages) the first
+		// setValue() adds them to all lines of the table
+		MD.setValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, yoff, ipart);
+		MD.setValue(EMDL_ORIENT_PSI, psi, ipart);
+
 		for (int j_smear = -max_smear; j_smear <= max_smear; j_smear++)
 		{
 			double smearw = (max_smear< XMIPP_EQUAL_ACCURACY) ? 1 : gaussian1D((double)j_smear, (double)max_smear/3);
@@ -936,7 +938,10 @@ void HelixAligner::expectation()
 		expectationOneParticleNoFFT(ipart);
 
 		if (ipart%nr_threads==0)
+		{
+			#pragma omp critical(helix_inimodel2d_progress)
 			progress_bar(ipart);
+		}
 	}
 
 	progress_bar(Xrects.size());

@@ -41,6 +41,9 @@ int main(int argc, char *argv[])
 
 		prm.initialise(rank, size);
 
+		// Rank 0 makes the output directory there; the others must not write into it before it exists
+		MPI_Barrier(MPI_COMM_WORLD);
+
 		if (prm.fn_revert != "")
 			REPORT_ERROR("You cannot use MPI for reverting subtraction.");
 

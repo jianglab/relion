@@ -3,7 +3,8 @@
  *
  * imposeHelicalSymmetryInRealSpace() runs over threads; its result must stay bitwise identical to
  * the original single-threaded loop, kept here verbatim (renamed) as the reference.
- * BackProjector::applyHelicalSymmetry() (Fourier space) likewise must not depend on the thread count.
+ * BackProjector::applyHelicalSymmetry() (Fourier space) likewise must not depend on the thread count, nor must
+ * localSearchHelicalSymmetry(), whose score calcCCofHelicalSymmetry() only visits the voxels it needs.
  */
 
 #include <catch2/catch.hpp>
@@ -15,6 +16,7 @@
 
 #include <omp.h>
 #include <random>
+#include <sstream>
 
 namespace
 {
@@ -384,6 +386,175 @@ struct ReferenceBackProjector : public BackProjector
 	}
 };
 
+// The symmetry search's score before the change, verbatim except for its name
+static bool referenceCalcCCofHelicalSymmetry(
+		const MultidimArray<RFLOAT>& v,
+		RFLOAT r_min_pix,
+		RFLOAT r_max_pix,
+		RFLOAT z_percentage,
+		RFLOAT rise_pix,
+		RFLOAT twist_deg,
+		RFLOAT& cc,
+		int& nr_asym_voxels)
+{
+	// TODO: go through every line to find bugs!!!
+	int rec_len, r_max_XY, startZ, finishZ;
+	double dist_r_pix, sum_pw1, sum_pw2, sum_n, sum_chunk = 0., sum_chunk_n = 0.;
+	//std::vector<RFLOAT> sin_rec, cos_rec, dev_voxel, dev_chunk;
+	std::vector<RFLOAT> sin_rec, cos_rec;
+
+	if ( (STARTINGZ(v) != FIRST_XMIPP_INDEX(ZSIZE(v))) || (STARTINGY(v) != FIRST_XMIPP_INDEX(YSIZE(v))) || (STARTINGX(v) != FIRST_XMIPP_INDEX(XSIZE(v))) )
+		REPORT_ERROR("helix.cpp::calcCCofHelicalSymmetry(): The origin of input 3D MultidimArray is not at the center (use v.setXmippOrigin() before calling this function)!");
+
+	// Check r_max
+	r_max_XY = (XSIZE(v) < YSIZE(v)) ? XSIZE(v) : YSIZE(v);
+	r_max_XY = (r_max_XY + 1) / 2 - 1;
+	if ( r_max_pix > (((RFLOAT)(r_max_XY)) - 0.01) )  // 0.01 - avoid segmentation fault
+		r_max_pix = (((RFLOAT)(r_max_XY)) - 0.01);
+
+	// Set startZ and finishZ
+	startZ = FLOOR( (-1.) * ((RFLOAT)(ZSIZE(v)) * z_percentage * 0.5) );
+	finishZ = CEIL( ((RFLOAT)(ZSIZE(v))) * z_percentage * 0.5 );
+	startZ = (startZ <= (STARTINGZ(v))) ? (STARTINGZ(v) + 1) : (startZ);
+	finishZ = (finishZ >= (FINISHINGZ(v))) ? (FINISHINGZ(v) - 1) : (finishZ);
+
+	// Calculate tabulated sine and cosine values
+	rec_len = 2 + (CEIL((RFLOAT(ZSIZE(v)) + 2.) / rise_pix));
+	sin_rec.clear();
+	cos_rec.clear();
+	sin_rec.resize(rec_len);
+	cos_rec.resize(rec_len);
+	for (int id = 0; id < rec_len; id++)
+#ifdef RELION_SINGLE_PRECISION
+		SINCOSF(DEG2RAD(((RFLOAT)(id)) * twist_deg), &sin_rec[id], &cos_rec[id]);
+#else
+		SINCOS(DEG2RAD(((RFLOAT)(id)) * twist_deg), &sin_rec[id], &cos_rec[id]);
+#endif
+
+	rise_pix = fabs(rise_pix);
+
+	// Test a chunk of Z length = rise
+	//dev_chunk.clear();
+	// Iterate through all coordinates on Z, Y and then X axes
+	FOR_ALL_ELEMENTS_IN_ARRAY3D(v)
+	{
+		RFLOAT xp, yp, zp, fx, fy, fz;
+
+		// Test a chunk of Z length = rise
+		// for(idz = startZ; (idz <= (startZ + ((int)(floor(rise_pix))))) && (idz <= finishZ); idz++)
+		if ( (k < startZ) || (k > (startZ + (FLOOR(rise_pix)))) || (k > finishZ) )
+			continue;
+
+		dist_r_pix = sqrt(i * i + j * j);
+		if ( (dist_r_pix < r_min_pix) || (dist_r_pix > r_max_pix) )
+			continue;
+
+		// Pick a voxel in the chunk
+		//dev_voxel.clear();
+		//dev_voxel.push_back(A3D_ELEM(v, k, i, j));
+
+		// Pick other voxels according to this voxel and helical symmetry
+		zp = k;
+		int rot_id = 0;
+		sum_pw1 = A3D_ELEM(v, k, i, j);
+		sum_pw2 = A3D_ELEM(v, k, i, j)*A3D_ELEM(v, k, i, j);
+		sum_n = 1.;
+		while (1)
+		{
+			// Rise
+			zp += rise_pix;
+			if (zp > finishZ) // avoid segmentation fault - finishZ is always strictly smaller than FINISHINGZ(v)!
+				break;
+
+			// Twist
+			rot_id++;
+			xp = ((RFLOAT)(j)) * cos_rec[rot_id] - ((RFLOAT)(i)) * sin_rec[rot_id];
+			yp = ((RFLOAT)(j)) * sin_rec[rot_id] + ((RFLOAT)(i)) * cos_rec[rot_id];
+
+			// Trilinear interpolation (with physical coords)
+			// Subtract STARTINGX,Y,Z to accelerate access to data
+			// In that way use DIRECT_A3D_ELEM, rather than A3D_ELEM
+			int x0, y0, z0, x1, y1, z1;
+			x0 = FLOOR(xp); fx = xp - x0; x0 -= STARTINGX(v); x1 = x0 + 1;
+			y0 = FLOOR(yp); fy = yp - y0; y0 -= STARTINGY(v); y1 = y0 + 1;
+			z0 = FLOOR(zp); fz = zp - z0; z0 -= STARTINGZ(v); z1 = z0 + 1;
+			// DEBUG
+			if ( (x0 < 0) || (y0 < 0) || (z0 < 0) || (x1 >= XSIZE(v)) || (y1 >= YSIZE(v)) || (z1 >= ZSIZE(v)) )
+				std::cout << " idzidyidx= " << k << ", " << i << ", " << j << ", x0x1y0y1z0z1= " << x0 << ", " << x1 << ", " << y0 << ", " << y1 << ", " << z0 << ", " << z1 << std::endl;
+
+			RFLOAT d000, d001, d010, d011, d100, d101, d110, d111;
+			d000 = DIRECT_A3D_ELEM(v, z0, y0, x0);
+			d001 = DIRECT_A3D_ELEM(v, z0, y0, x1);
+			d010 = DIRECT_A3D_ELEM(v, z0, y1, x0);
+			d011 = DIRECT_A3D_ELEM(v, z0, y1, x1);
+			d100 = DIRECT_A3D_ELEM(v, z1, y0, x0);
+			d101 = DIRECT_A3D_ELEM(v, z1, y0, x1);
+			d110 = DIRECT_A3D_ELEM(v, z1, y1, x0);
+			d111 = DIRECT_A3D_ELEM(v, z1, y1, x1);
+
+			RFLOAT dx00, dx01, dx10, dx11;
+			dx00 = LIN_INTERP(fx, d000, d001);
+			dx01 = LIN_INTERP(fx, d100, d101);
+			dx10 = LIN_INTERP(fx, d010, d011);
+			dx11 = LIN_INTERP(fx, d110, d111);
+
+			RFLOAT dxy0, dxy1, ddd;
+			dxy0 = LIN_INTERP(fy, dx00, dx10);
+			dxy1 = LIN_INTERP(fy, dx01, dx11);
+
+			ddd = LIN_INTERP(fz, dxy0, dxy1);
+
+			// Record this voxel
+			sum_pw1 += ddd;
+			sum_pw2 += ddd * ddd;
+			sum_n += 1.;
+
+			// dev_voxel.push_back(ddd);
+		}
+
+		sum_pw1 /= sum_n;
+		sum_pw2 /= sum_n;
+		//dev_chunk.push_back(sum_pw2 - sum_pw1 * sum_pw1);
+		// Sum_chunk
+		sum_chunk += sum_pw2 - sum_pw1 * sum_pw1;
+		sum_chunk_n += 1.;
+
+		/*
+		// Calc dev of this voxel in the chunk
+		if (dev_voxel.size() > 1)
+		{
+			sum_pw1 = sum_pw2 = 0.;
+			for (int id = 0; id < dev_voxel.size(); id++)
+			{
+				sum_pw1 += dev_voxel[id];
+				sum_pw2 += dev_voxel[id] * dev_voxel[id];
+			}
+			sum_pw1 /= dev_voxel.size();
+			sum_pw2 /= dev_voxel.size();
+			// TODO: record stddev or dev???
+			dev_chunk.push_back(sum_pw2 - sum_pw1 * sum_pw1);
+		}
+		dev_voxel.clear();
+		*/
+	}
+
+	// Calc avg of all voxels' devs in this chunk (for a specific helical symmetry)
+	if (sum_chunk_n < 1)
+	{
+		cc = (1e10);
+		nr_asym_voxels = 0;
+		return false;
+	}
+	else
+	{
+		cc = (sum_chunk / sum_chunk_n);
+	}
+	nr_asym_voxels = sum_chunk_n;
+	//dev_chunk.clear();
+
+	return true;
+};
+
 MultidimArray<RFLOAT> randomVolume(int n, unsigned seed)
 {
 	MultidimArray<RFLOAT> v(n, n, n);
@@ -413,6 +584,68 @@ TEST_CASE("helical symmetry in real space: the same at any thread count as the o
 				if (DIRECT_MULTIDIM_ELEM(a, n) != DIRECT_MULTIDIM_ELEM(b, n)) { same = false; break; }
 			CHECK(same);
 		}
+}
+
+TEST_CASE("helical symmetry search: the score is that of the loop over the whole volume", "[helix_symmetry]")
+{
+	struct Case { int nz, ny, nx; RFLOAT r_min, r_max, z_frac, rise_pix, twist; };
+	for (const Case &c : {Case{48, 48, 48, -1., 14., 0.3, 2.375, -1.2}, Case{48, 48, 48, 4., 11.3, 0.5, 1.19, 179.4},
+	                      Case{49, 49, 49, 0., 100., 1., 7.9, 30.}, Case{80, 40, 40, 2., 19.9, 0.3, 40., 5.},
+	                      Case{48, 48, 48, 20., 10., 0.3, 2., 1.}})
+	{
+		INFO("box " << c.nz << " x " << c.ny << " x " << c.nx << " twist " << c.twist << " rise " << c.rise_pix);
+		MultidimArray<RFLOAT> v(c.nz, c.ny, c.nx);
+		std::mt19937 rng(3);
+		std::normal_distribution<RFLOAT> g(0., 1.);
+		FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(v) DIRECT_MULTIDIM_ELEM(v, n) = g(rng);
+		v.setXmippOrigin();
+		RFLOAT cc = -1., cc_ref = -2.;
+		int nr = -1, nr_ref = -2;
+		const bool ok = calcCCofHelicalSymmetry(v, c.r_min, c.r_max, c.z_frac, c.rise_pix, c.twist, cc, nr);
+		const bool ok_ref = referenceCalcCCofHelicalSymmetry(v, c.r_min, c.r_max, c.z_frac, c.rise_pix, c.twist, cc_ref, nr_ref);
+		CHECK(ok == ok_ref);
+		CHECK(cc == cc_ref);
+		CHECK(nr == nr_ref);
+	}
+}
+
+TEST_CASE("helical symmetry search: the same at any thread count", "[helix_symmetry]")
+{
+	// A smooth helix with a little noise
+	const int n = 64;
+	const RFLOAT angpix = 2., rise_A = 4.75, twist = -1.2;
+	MultidimArray<RFLOAT> v = randomVolume(n, 4);
+	v.setXmippOrigin();
+	FOR_ALL_ELEMENTS_IN_ARRAY3D(v)
+	{
+		const RFLOAT a = DEG2RAD(twist * k * angpix / rise_A);
+		const RFLOAT x = 9. * cos(a), y = 9. * sin(a);
+		A3D_ELEM(v, k, i, j) = 0.05 * A3D_ELEM(v, k, i, j) + (1. + cos(2. * PI * k * angpix / rise_A))
+				* exp(-((j - x) * (j - x) + (i - y) * (i - y)) / 18.);
+	}
+	auto search = [&](int threads, RFLOAT &rise, RFLOAT &tw)
+	{
+		std::ostringstream out;
+		localSearchHelicalSymmetry(v, angpix, 60., -1., 36., 0.4, 4.6, 4.9, -1., rise, -1.6, -0.8, -1., tw, &out, false, threads);
+		return out.str();
+	};
+	RFLOAT rise1, twist1;
+	const std::string out1 = search(1, rise1, twist1);
+	CHECK(rise1 == Approx(rise_A).margin(0.05));
+	CHECK(twist1 == Approx(twist).margin(0.05));
+	for (int threads : {3, 16, 0})
+	{
+		INFO("threads " << threads);
+		RFLOAT rise, tw;
+		CHECK(search(threads, rise, tw) == out1);   // every symmetry tried, with its score
+		CHECK(rise == rise1);
+		CHECK(tw == twist1);
+	}
+
+	// An error is reported, not thrown inside the parallel loop
+	RFLOAT rise, tw;
+	v.xinit += 1;
+	CHECK_THROWS_AS(search(4, rise, tw), RelionError);
 }
 
 TEST_CASE("helical symmetry in Fourier space: the same at any thread count", "[helix_symmetry]")

@@ -22,6 +22,7 @@
 #include "src/autopicker.h"
 #include "src/virtual_movie_averages.h"
 #include "src/async_file_writer.h"
+#include "src/python_server.h"
 #include <omp.h>
 #include <mpi.h>
 #include <src/jaz/single_particle/new_ft.h>
@@ -3097,6 +3098,40 @@ void AutoPicker::autoPickTopazOneMicrograph(FileName &fn_mic, int rank)
 	// each rank has its own proc directory, so they can be deleted below independently
 	// that's necessary as topaz cannot have this directory existing already when outputing to it in preprocess...
 
+	// The command to predict coordinates
+	std::ostringstream args;
+	args << "extract ";
+	if (autopick_helical_segments)
+	{
+		args << " --filaments ";
+		if (helical_tube_length_min > 0)
+		{
+			int length_min_pix = ROUND(helical_tube_length_min / (topaz_downscale *angpix ));
+			args << " --filaments_length " << integerToString(length_min_pix);
+		}
+		if (do_topaz_plot)
+		{
+			args << " --filaments_plot ";
+		}
+
+	}
+	args << " -t " << floatToString(topaz_threshold);
+	args << " -r " << integerToString(topaz_radius);
+	args << " -d " << integerToString(device_id);
+	args << " -x " << integerToString(topaz_downscale);
+	if (topaz_model != "")
+		args << " -m " << topaz_model;
+	args << " -o " << fn_local_pick;
+	args << " " << fn_local_mic;
+	args << " " << topaz_additional_args;
+
+	// Topaz stays loaded for all micrographs (not a program of the user's own, that may not know how to). It loads in the
+	// background, during the preprocessing of the first micrograph
+	static PythonServer server(fn_topaz_exe, "Topaz");
+	const bool use_server = fn_topaz_exe.afterLastOf("/") == "relion_python_topaz";
+	if (use_server)
+		server.start(args.str());
+
 	// Preprocess analogous to --afine option in topaz, but use RELION code
 	preprocessMicrographTopaz(fn_mic, fn_local_mic, topaz_downscale);
 
@@ -3106,32 +3141,9 @@ void AutoPicker::autoPickTopazOneMicrograph(FileName &fn_mic, int rank)
 	if (!fh)
 	 REPORT_ERROR( (std::string)"AutoPicker::autoPickTopazOneMicrograph cannot create file: " + fn_script);
 
+	// (written also if the server runs it: to see what was done, and to do it by hand)
 	fh << "#!" << fn_shell  << std::endl;
-	fh << fn_topaz_exe << " extract ";
-	if (autopick_helical_segments)
-	{
-		fh << " --filaments ";
-		if (helical_tube_length_min > 0)
-		{
-			int length_min_pix = ROUND(helical_tube_length_min / (topaz_downscale *angpix ));
-			fh << " --filaments_length " << integerToString(length_min_pix);
-		}
-		if (do_topaz_plot)
-		{
-			fh << " --filaments_plot ";
-		}
-
-	}
-	fh << " -t " << floatToString(topaz_threshold);
-	fh << " -r " << integerToString(topaz_radius);
-	fh << " -d " << integerToString(device_id);
-	fh << " -x " << integerToString(topaz_downscale);
-	if (topaz_model != "")
-		fh << " -m " << topaz_model;
-	fh << " -o " << fn_local_pick;
-	fh << " " << fn_local_mic;
-	fh << " " << topaz_additional_args;
-	fh << std::endl;
+	fh << fn_topaz_exe << " " << args.str() << std::endl;
 	fh.close();
 
 	// "&>" merges stdout and stderr but this is not POSIX comliant.
@@ -3143,7 +3155,11 @@ void AutoPicker::autoPickTopazOneMicrograph(FileName &fn_mic, int rank)
 	//  http://heirloom.sourceforge.net/sh/sh.1.html
 	//  https://unix.stackexchange.com/questions/590694/posix-compliant-way-to-redirect-stdout-and-stderr-to-a-file
 	std::string command = fn_shell + " " + fn_script + " > " + fn_log + " 2>&1";
-	if (system(command.c_str())) std::cerr << "WARNING: there was an error in picking: " << fn_mic << std::endl;
+	if (!use_server || !server.run(args.str(), fn_log))
+	{
+		if (system(command.c_str())) std::cerr << "WARNING: there was an error in picking: " << fn_mic << std::endl;
+		else server.giveUp();
+	}
 
 	// Now convert output .txt into Relion-style .star files!
 	// No need to pass downscale factor, as picks are already up-scaled using -x in topaz extract command above!

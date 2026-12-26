@@ -15,6 +15,7 @@ set(RELION_UNIT_TEST_SOURCES
  test_group_size_tuner.cpp
  test_filament_groups.cpp
  test_ctf.cpp
+ test_ctf_fit_kernel.cpp
  test_fft_nufft_consistency.cpp
  test_fftw.cpp
  test_metadata_table.cpp
@@ -73,6 +74,7 @@ set(RELION_UNIT_TEST_SOURCES
     test_helix_symmetry_parallel.cpp
     test_fftw_plans.cpp
     test_bulk_threads.cpp
+    test_pruned_ref_ft.cpp
     test_gpu_reconstruct.cpp
     test_gpu_switch.cpp
     test_ctf_memo.cpp

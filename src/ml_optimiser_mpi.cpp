@@ -3042,7 +3042,8 @@ void MlOptimiserMpi::maximization()
 								tstep,
 								mymodel.helical_twist[ith_recons],
 								NULL,
-								rectMaskAlongLength());
+								rectMaskAlongLength(),
+								nr_threads);
 					}
 					// Sjors & Shaoda Apr 2015 - Apply real space helical symmetry and real space Z axis expansion.
 					if ( (do_helical_refine) && (!ignore_helical_symmetry) && (!has_converged) && mymodel.ref_dim != 2)
@@ -3187,7 +3188,8 @@ void MlOptimiserMpi::maximization()
 										tstep,
 										mymodel.helical_twist[ith_recons],
 										NULL,
-										rectMaskAlongLength());
+										rectMaskAlongLength(),
+										nr_threads);
 							}
 							// Sjors & Shaoda Apr 2015 - Apply real space helical symmetry and real space Z axis expansion.
 							if( (do_helical_refine) && (!ignore_helical_symmetry) && (!has_converged) && mymodel.ref_dim != 2 )

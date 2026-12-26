@@ -222,7 +222,7 @@ public:
 	void run_locres(int rank = 0, int size = 1);
 
 	// General Running
-	void run();
+	void run(int rank = 0, int size = 1);
 
 };
 

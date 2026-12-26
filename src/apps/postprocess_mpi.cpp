@@ -42,7 +42,7 @@ int main(int argc, char *argv[])
 		if (prm.do_locres)
 			prm.run_locres(rank, size);
 		else
-			prm.run();
+			prm.run(rank, size);
 	}
 	catch (RelionError XE)
 	{

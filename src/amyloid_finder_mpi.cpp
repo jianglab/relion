@@ -55,8 +55,8 @@ void AmyloidFinderMpi::deviceInitialise()
 	// Sequential initialisation of GPUs on all ranks
 	if (!std::isdigit(*gpu_ids.begin()))
 		device_id = node->rank%devCount;
-	else
-		device_id = textToInteger((allThreadIDs[node->rank][0]).c_str());
+	else // with fewer devices than ranks, start again from the first (as relion_refine_mpi does)
+		device_id = textToInteger((allThreadIDs[node->rank % allThreadIDs.size()][0]).c_str());
 
 	for (int follower = 0; follower < node->size; follower++)
 	{

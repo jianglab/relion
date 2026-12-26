@@ -786,7 +786,14 @@ void Projector::computeFourierTransformMap(
 	// Pad translated map with zeros
 	vol_in.setXmippOrigin();
 	Mpad.setXmippOrigin();
-	if(do_heavy)
+	// 3D maps on the CPU: the padded map is mostly zeros and only a sphere of its transform is kept, so transform
+	// the lines that matter one by one (prunedTransform) and never touch Mpad and Faux, two arrays of several GB.
+	// RELION_PRUNED_FT=0 goes back to the transform of the whole padded map.
+	const bool pruned = relionPrunedFt() && do_heavy && !do_gpu && ref_dim == 3 &&
+	                    STARTINGZ(*vol_src) >= STARTINGZ(Mpad) && FINISHINGZ(*vol_src) <= FINISHINGZ(Mpad) &&
+	                    STARTINGY(*vol_src) >= STARTINGY(Mpad) && FINISHINGY(*vol_src) <= FINISHINGY(Mpad) &&
+	                    STARTINGX(*vol_src) >= STARTINGX(Mpad) && FINISHINGX(*vol_src) <= FINISHINGX(Mpad);
+	if(do_heavy && !pruned)
 	{
 #if defined _CUDA_ENABLED || defined _HIP_ENABLED
 		if(do_gpu)
@@ -980,7 +987,8 @@ void Projector::computeFourierTransformMap(
 		}
 		else
 #endif
-		transformer.FourierTransform(Mpad, Faux, false);
+		if (!pruned)
+			transformer.FourierTransform(Mpad, Faux, false);
 	TIMING_TOC(TIMING_TRANS);
 	cft_lap("fft");
 
@@ -994,7 +1002,8 @@ void Projector::computeFourierTransformMap(
 		}
 		else
 #endif
-		CenterFFTbySign(Faux);
+		if (!pruned)
+			CenterFFTbySign(Faux);
 	TIMING_TOC(TIMING_CENTER);
 	cft_lap("center");
 
@@ -1105,6 +1114,9 @@ void Projector::computeFourierTransformMap(
 		}
 		else
 #endif
+		if (pruned)
+			prunedTransform(*vol_src, padoridim, max_r2, min_r2, normfft, fourier_mask, power_spectrum, counter);
+		else
 		{
 		// Three passes, with the same result as the original single loop: (1) set the data array, every
 		// element independently, over threads; (2) the power spectrum, a sum, in the original order on
@@ -1256,6 +1268,152 @@ void Projector::computeFourierTransformMap(
 	proj_timer.printTimes(false);
 #endif
 
+}
+
+// The transform is separable: lines along x, then y, then z. The lines through the padding only are zero and are
+// not transformed, and neither is anything that ends outside the sphere. With padding 2 that leaves about a
+// fifth of the work. The idea is that of the pruned reference transform of RELION-5 Neon (LabBMH/relion-5-neon,
+// after moritztng/tt-cryo); here the result of the x and y transforms waits in the output array itself where it
+// fits, so that no other large array is needed.
+void Projector::prunedTransform(const MultidimArray<RFLOAT> &vol, long int N, long int max_r2, long int min_r2, RFLOAT normfft,
+                                const MultidimArray<RFLOAT> *fourier_mask, MultidimArray<RFLOAT> &power_spectrum,
+                                MultidimArray<RFLOAT> &counter)
+{
+	const long int nz = ZSIZE(vol), ny = YSIZE(vol), nx = XSIZE(vol);
+	const long int first = FIRST_XMIPP_INDEX(N); // the origin of the padded map
+	const long int offz = STARTINGZ(vol) - first, offy = STARTINGY(vol) - first, offx = STARTINGX(vol) - first;
+
+	// The frequencies of the padded transform that reach into the sphere, in FFTW's order (N/2 has the positive sign)
+	std::vector<long int> freq;
+	for (long int m = 0; m < N; m++)
+	{
+		const long int f = (m <= N / 2) ? m : m - N;
+		if (f * f <= max_r2) freq.push_back(f);
+	}
+	const long int M = freq.size();
+	auto index = [N](long int f) { return (f < 0) ? f + N : f; };
+	// For each y frequency: how many x frequencies are inside
+	std::vector<long int> row_len(M);
+	long int longest = 0;
+	for (long int m = 0; m < M; m++)
+	{
+		long int l = 0;
+		while (l <= N / 2 && l * l + freq[m] * freq[m] <= max_r2) l++;
+		row_len[m] = l;
+		longest = std::max(longest, l);
+	}
+	// The shell of every squared radius
+	std::vector<int> shell(max_r2 + 1);
+	for (long int r2 = 0; r2 <= max_r2; r2++)
+		shell[r2] = ROUND(sqrt((RFLOAT)r2) / padding_factor);
+	const long int nshell = XSIZE(power_spectrum);
+
+	// Between the y and the z transforms: slice z of the map, at the y and x frequencies. In `data` where it has enough planes
+	const bool in_place = (nz <= ZSIZE(data));
+	MultidimArray<Complex> own;
+	if (!in_place) own.resizeNoCp(nz, YSIZE(data), XSIZE(data));
+	MultidimArray<Complex> &mid = in_place ? data : own;
+	const long int plane = YXSIZE(data), width = XSIZE(data);
+	auto row = [&](long int m) { return (freq[m] - STARTINGY(data)) * width; };
+
+	const FftLine line_x(N, FftLine::REAL_TO_COMPLEX), line_yz(N, FftLine::FORWARD);
+	const RFLOAT scale = (RFLOAT)1. / ((RFLOAT)N * (RFLOAT)N * (RFLOAT)N);
+
+	const int block = 16;               // lines gathered and scattered together, for the cache
+	const long int stride = N + 8;      // the lines of a block are not a multiple of the page size apart
+	std::vector<RFLOAT> row_power(M * nshell, 0.), row_count(M * nshell, 0.);
+
+	const int nt = relionBulkThreads((size_t)N * N * N);
+	#pragma omp parallel num_threads(nt) if(nt > 1)
+	{
+		std::vector<Complex> space(2 * block * stride + ny * longest + 2 * stride + 16);
+		Complex *in = (Complex*)(((uintptr_t)space.data() + 63) / 64 * 64);
+		Complex *out = in + block * stride, *slice = out + block * stride, *line = slice + (ny * longest + 1) / 2 * 2;
+		RFLOAT *real_line = (RFLOAT*)line;
+		Complex *line_out = line + (N / 2 + 1 + 1) / 2 * 2;
+
+		// x and y, slice by slice
+		#pragma omp for schedule(static)
+		for (long int z = 0; z < nz; z++)
+		{
+			for (long int i = 0; i < N; i++) real_line[i] = 0.;
+			for (long int y = 0; y < ny; y++)
+			{
+				memcpy(real_line + offx, &DIRECT_A3D_ELEM(vol, z, y, 0), nx * sizeof(RFLOAT));
+				line_x.execute(real_line, line_out);
+				memcpy((void*)(slice + y * longest), (const void*)line_out, longest * sizeof(Complex));
+			}
+			memset((void*)in, 0, block * stride * sizeof(Complex));
+			for (long int j0 = 0; j0 < longest; j0 += block)
+			{
+				const int nb = std::min((long int)block, longest - j0);
+				for (long int y = 0; y < ny; y++)
+					for (int b = 0; b < nb; b++)
+						in[b * stride + offy + y] = slice[y * longest + j0 + b];
+				for (int b = 0; b < nb; b++)
+					line_yz.execute(in + b * stride, out + b * stride);
+				for (long int m = 0; m < M; m++)
+				{
+					Complex *to = MULTIDIM_ARRAY(mid) + z * plane + row(m) + j0;
+					const long int i = index(freq[m]);
+					const int nb_in = std::min((long int)nb, row_len[m] - j0);
+					for (int b = 0; b < nb_in; b++)
+						to[b] = out[b * stride + i];
+				}
+			}
+		}
+
+		// z, all lines with the same y frequency together
+		memset((void*)in, 0, block * stride * sizeof(Complex));
+		#pragma omp for schedule(dynamic, 4)
+		for (long int m = 0; m < M; m++)
+		{
+			const long int ip = freq[m];
+			RFLOAT *power = &row_power[m * nshell], *count = &row_count[m * nshell];
+			for (long int j0 = 0; j0 < row_len[m]; j0 += block)
+			{
+				const int nb = std::min((long int)block, row_len[m] - j0);
+				for (long int z = 0; z < nz; z++)
+				{
+					Complex *from = MULTIDIM_ARRAY(mid) + z * plane + row(m) + j0;
+					for (int b = 0; b < nb; b++)
+					{
+						in[b * stride + offz + z] = from[b];
+						if (in_place) from[b] = 0.;
+					}
+				}
+				for (int b = 0; b < nb; b++)
+					line_yz.execute(in + b * stride, out + b * stride);
+				for (long int k = 0; k < M; k++)
+				{
+					const long int kp = freq[k], kz = index(kp), r2_ki = kp * kp + ip * ip;
+					Complex *to = MULTIDIM_ARRAY(data) + (kp - STARTINGZ(data)) * plane + row(m) + j0;
+					for (int b = 0; b < nb; b++)
+					{
+						const long int jp = j0 + b, r2 = r2_ki + jp * jp;
+						if (r2 > max_r2) break;
+						const RFLOAT w = (fourier_mask != NULL) ? FFTW_ELEM(*fourier_mask, ROUND(kp/padding_factor), ROUND(ip/padding_factor), ROUND(jp/padding_factor)) : (RFLOAT)1.;
+						// The origin of the map is the middle of the padded box: the sign alternates (CenterFFTbySign)
+						const RFLOAT f = ((kp ^ ip ^ jp) & 1) ? -scale : scale;
+						const Complex v = w * (f * out[b * stride + kz]) * normfft;
+						// Factor two because of two-dimensionality of the complex plane
+						power[shell[r2]] += norm(v) / 2.;
+						count[shell[r2]] += w;
+						// The high-pass filter does not affect the power spectrum
+						to[b] = (r2 <= min_r2) ? Complex(0., 0.) : v;
+					}
+				}
+			}
+		}
+	}
+
+	// Summed per y frequency and in their order: the same for any number of threads
+	for (long int m = 0; m < M; m++)
+		for (long int s = 0; s < nshell; s++)
+		{
+			DIRECT_A1D_ELEM(power_spectrum, s) += row_power[m * nshell + s];
+			DIRECT_A1D_ELEM(counter, s) += row_count[m * nshell + s];
+		}
 }
 
 void Projector::griddingCorrect(MultidimArray<RFLOAT> &vol_in)

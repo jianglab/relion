@@ -28,6 +28,12 @@ if [ ! -x "$python_executable" ]; then
     fi
 fi
 
+# RELION keeps one of these processes for all its calls (src/python_server.h; RELION_PYTHON_SERVER=0 turns that off)
+if [ "$1" = "--relion-server" ]; then
+  [ -n "$torch_home" ] && export TORCH_HOME="$torch_home"
+  exec "$python_executable" "$(dirname "$0")/relion_python_server.py" blush
+fi
+
 # Run the Python script with forwarded arguments
 if [ -n "$torch_home" ]; then
   TORCH_HOME="$torch_home" "$python_executable" -c "from relion_blush import main; exit(main())" "$@"

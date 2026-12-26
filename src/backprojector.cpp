@@ -26,6 +26,7 @@
 
 #include "src/backprojector.h"
 #include "src/gpu_reconstruct.h"
+#include "src/python_server.h"
 
 #include <atomic>
 #include <chrono>
@@ -1513,6 +1514,11 @@ void BackProjector::externalReconstruct(MultidimArray<RFLOAT> &vol_out,
 	const int max_r2 = ROUND(r_max * padding_factor) * ROUND(r_max * padding_factor);
 	int padoridim = ROUND(padding_factor * ori_size);
 
+	// Blush stays loaded for the reconstructions to come. The first time, it loads while the arrays are written
+	static PythonServer blush_server("relion_python_blush", "Blush");
+	if (do_blush)
+		blush_server.start(fn_star + " " + blush_args);
+
 	// Write out data array
 	Image<Complex> Idata;
 	if (ref_dim == 2) Idata().resize(pad_size, pad_size/2+1);
@@ -1568,31 +1574,36 @@ void BackProjector::externalReconstruct(MultidimArray<RFLOAT> &vol_out,
 
 	if (do_blush)
 	{
-		//run python wrapper command
-		std::string cmd = "relion_python_blush " + fn_star;
-
-		cmd += " " + blush_args;
-
-		FILE* pipe = popen(cmd.c_str(), "r");
-		if (!pipe)
-			throw std::runtime_error("Failed to dispatch command: " + cmd);
-
-		char buffer[128];
+		// Run the python wrapper command
+		const std::string args = fn_star + " " + blush_args;
 		std::string result;
-
-		// read till end of process
-		while (!feof(pipe))
-			if (fgets(buffer, 128, pipe) != nullptr)
-				result += buffer;
-
-		pclose(pipe);
-
-		if (trim2(result) != "success")
+		if (!blush_server.run(args, "", &result) || trim2(result) != "success")
 		{
-			std::cerr << std::endl << "Something went wrong in the external Python call..." << std::endl;
-			std::cerr << "Command: " << cmd << std::endl;
-			std::cerr << result << std::endl;
-			exit(1);
+			// No server, or it failed: a process for this reconstruction alone
+			std::string cmd = "relion_python_blush " + args;
+
+			FILE* pipe = popen(cmd.c_str(), "r");
+			if (!pipe)
+				throw std::runtime_error("Failed to dispatch command: " + cmd);
+
+			char buffer[128];
+			result = "";
+
+			// read till end of process
+			while (!feof(pipe))
+				if (fgets(buffer, 128, pipe) != nullptr)
+					result += buffer;
+
+			pclose(pipe);
+
+			if (trim2(result) != "success")
+			{
+				std::cerr << std::endl << "Something went wrong in the external Python call..." << std::endl;
+				std::cerr << "Command: " << cmd << std::endl;
+				std::cerr << result << std::endl;
+				exit(1);
+			}
+			blush_server.giveUp();
 		}
 	}
 	else
@@ -3139,6 +3150,114 @@ void BackProjector::convoluteBlobRealSpace(FourierTransformer &transformer, bool
 	transformer.FourierTransform();
 }
 
+// The counterpart of Projector::prunedTransform: lines along z, then y, then x. After each transform only the part
+// inside the map is kept; lines outside the resolution sphere are zero and are not transformed.
+void BackProjector::prunedInverse(MultidimArray<Complex> &Fin, long int N, RFLOAT normfft, MultidimArray<RFLOAT> &Mout)
+{
+	const long int n = ori_size, off = FIRST_XMIPP_INDEX(n) - FIRST_XMIPP_INDEX(N);
+	const long int P = ZSIZE(Fin), width = XSIZE(Fin), plane = YXSIZE(Fin);
+
+	// The frequencies of the padded transform that Fin has, with their places in both, as windowFourierTransform()
+	// copies them: from a smaller transform without its corners, from a larger one everything up to N/2
+	const bool grow = N / 2 + 1 > width;
+	const long int size = grow ? P : N, half = size / 2 + 1, max_r2 = grow ? (width - 1) * (width - 1) : 3 * N * N;
+	struct Freq { long int f, in, out; };
+	std::vector<Freq> freq(size);
+	for (long int m = 0; m < size; m++)
+	{
+		const long int f = (m < half) ? m : m - size;
+		freq[m] = { f, (f < 0) ? f + P : f, (f < 0) ? f + N : f };
+	}
+
+	// Between the z and the y transforms: plane z of the map, at the y and x frequencies. In Fin where it has enough planes
+	const bool in_place = (n <= P);
+	MultidimArray<Complex> own;
+	if (!in_place) own.resizeNoCp(n, P, width);
+	MultidimArray<Complex> &mid = in_place ? Fin : own;
+
+	Mout.reshape(n, n, n);
+	Mout.setXmippOrigin();
+
+	const FftLine line_yz(N, FftLine::BACKWARD), line_x(N, FftLine::COMPLEX_TO_REAL);
+	const int block = 16;               // lines gathered and scattered together, for the cache
+	const long int stride = N + 8;      // the lines of a block are not a multiple of the page size apart
+
+	const int nt = relionBulkThreads((size_t)N * N * N);
+	#pragma omp parallel num_threads(nt) if(nt > 1)
+	{
+		std::vector<Complex> space(2 * block * stride + n * half + 2 * stride + 16);
+		Complex *in = (Complex*)(((uintptr_t)space.data() + 63) / 64 * 64);
+		Complex *out = in + block * stride, *slice = out + block * stride, *line = slice + (n * half + 1) / 2 * 2;
+		RFLOAT *real_line = (RFLOAT*)(line + (N / 2 + 1 + 1) / 2 * 2);
+		memset((void*)in, 0, block * stride * sizeof(Complex));
+
+		// z, all lines with the same y frequency together
+		#pragma omp for schedule(dynamic, 4)
+		for (long int m = 0; m < size; m++)
+		{
+			const long int ip = freq[m].f, i = freq[m].in;
+			for (long int j0 = 0; j0 < half; j0 += block)
+			{
+				const int nb = std::min((long int)block, half - j0);
+				bool any = false;
+				for (const Freq &z : freq)
+				{
+					const Complex *from = MULTIDIM_ARRAY(Fin) + z.in * plane + i * width + j0;
+					for (int b = 0; b < nb; b++)
+					{
+						const long int jp = j0 + b;
+						Complex v(0., 0.);
+						if (z.f * z.f + ip * ip + jp * jp <= max_r2)
+							v = ((z.f ^ ip ^ jp) & 1) ? Complex(-from[b].real, -from[b].imag) : from[b]; // CenterFFTbySign
+						any = any || v.real != 0. || v.imag != 0.;
+						in[b * stride + z.out] = v;
+					}
+				}
+				if (any)
+					for (int b = 0; b < nb; b++)
+						line_yz.execute(in + b * stride, out + b * stride);
+				for (long int z = 0; z < n; z++)
+				{
+					Complex *to = MULTIDIM_ARRAY(mid) + z * plane + i * width + j0;
+					for (int b = 0; b < nb; b++)
+						to[b] = any ? out[b * stride + off + z] : Complex(0., 0.);
+				}
+			}
+		}
+
+		// y and x, plane by plane
+		memset((void*)in, 0, block * stride * sizeof(Complex));
+		#pragma omp for schedule(static)
+		for (long int z = 0; z < n; z++)
+		{
+			for (long int j0 = 0; j0 < half; j0 += block)
+			{
+				const int nb = std::min((long int)block, half - j0);
+				for (const Freq &y : freq)
+				{
+					const Complex *from = MULTIDIM_ARRAY(mid) + z * plane + y.in * width + j0;
+					for (int b = 0; b < nb; b++)
+						in[b * stride + y.out] = from[b];
+				}
+				for (int b = 0; b < nb; b++)
+					line_yz.execute(in + b * stride, out + b * stride);
+				for (long int y = 0; y < n; y++)
+					for (int b = 0; b < nb; b++)
+						slice[y * half + j0 + b] = out[b * stride + off + y];
+			}
+			for (long int y = 0; y < n; y++)
+			{
+				memcpy((void*)line, (const void*)(slice + y * half), half * sizeof(Complex));
+				for (long int j = half; j <= N / 2; j++) line[j] = Complex(0., 0.); // the transform overwrites its input
+				line_x.execute(line, real_line);
+				RFLOAT *to = &DIRECT_A3D_ELEM(Mout, z, y, 0);
+				for (long int x = 0; x < n; x++)
+					to[x] = real_line[off + x] / normfft;
+			}
+		}
+	}
+}
+
 void BackProjector::windowToOridimRealSpace(FourierTransformer &transformer, MultidimArray<RFLOAT> &Mout, bool printTimes)
 {
 	if (rect)
@@ -3181,6 +3300,22 @@ void BackProjector::windowToOridimRealSpace(FourierTransformer &transformer, Mul
 	}
 	tt.write("windoworidim_Fin.spi");
 #endif
+
+	// 3D: only the lines of the inverse transform that matter
+	if (ref_dim == 3 && relionPrunedFt() && YSIZE(Fin) / 2 + 1 == XSIZE(Fin) && ZSIZE(Fin) == YSIZE(Fin) && padoridim >= ori_size)
+	{
+		normfft = (RFLOAT)(padding_factor * padding_factor * padding_factor);
+		if (data_dim != 3) normfft = (RFLOAT)(padding_factor * padding_factor * padding_factor * ori_size);
+		prunedInverse(Fin, padoridim, normfft, Mout);
+		Fin.clear();
+		transformer.fReal = NULL; // Make sure to re-calculate fftw plan
+		RCTOC(OriDimTimer,OriDim2);
+		RCTIC(OriDimTimer,OriDim9);
+		// Mask out corners to prevent aliasing artefacts
+		softMaskOutsideMap(Mout);
+		RCTOC(OriDimTimer,OriDim9);
+		return;
+	}
 
     // Resize incoming complex array to the correct size
 	windowFourierTransform(Fin, padoridim);

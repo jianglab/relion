@@ -66,7 +66,7 @@ void Postprocessing::read(int argc, char **argv)
 	locres_edgwidth = textToFloat(parser.getOption("--locres_edgwidth", "Width of soft edge (in A) on masks for local-resolution map (default = sampling)", "-1"));
 	locres_randomize_fsc = textToFloat(parser.getOption("--locres_randomize_at", "Randomize phases from this resolution (in A)", "25."));
 	locres_minres = textToFloat(parser.getOption("--locres_minres", "Lowest local resolution allowed (in A)", "50."));
-	locres_threads = textToInteger(parser.getOption("--j", "Threads for --locres (default: chosen from the cores and the free memory)", "-1"));
+	locres_threads = textToInteger(parser.getOption("--j", "Threads (default: chosen from the cores and, for --locres, the free memory)", "-1"));
 	do_gpu = parser.checkOption("--gpu", "Use GPU acceleration for local-resolution estimation (default: auto when a CUDA GPU is available; optional device IDs)");
 	gpu_ids = parser.getOption("--gpu", "Device ids for --gpu, e.g. 0 or \"0:1\"", "default");
 	dont_gpu = parser.checkOption("--dont_gpu", "Disable automatic GPU acceleration for --locres (force CPU)");
@@ -1095,13 +1095,9 @@ void Postprocessing::writeFscDat(MetaDataTable &MDfsc)
 	}
 }
 
-void Postprocessing::run_locres(int rank, int size)
+// The MPI ranks on this rank's computer
+static int ranksOnThisNode(int rank, int size)
 {
-	// Read input maps and perform some checks
-	initialise();
-
-	const long int nx = XSIZE(I1()), ny = YSIZE(I1()), nz = ZSIZE(I1());
-	const long int nfx = nx / 2 + 1;
 	int ranks_here = 1;
 	if (size > 1)
 	{
@@ -1110,6 +1106,17 @@ void Postprocessing::run_locres(int rank, int size)
 		MPI_Comm_size(node, &ranks_here);
 		MPI_Comm_free(&node);
 	}
+	return ranks_here;
+}
+
+void Postprocessing::run_locres(int rank, int size)
+{
+	// Read input maps and perform some checks
+	initialise();
+
+	const long int nx = XSIZE(I1()), ny = YSIZE(I1()), nz = ZSIZE(I1());
+	const long int nfx = nx / 2 + 1;
+	const int ranks_here = ranksOnThisNode(rank, size);
 	const int setup_threads = (locres_threads > 0) ? locres_threads : std::max(1, omp_get_num_procs() / ranks_here);
 	relionFftwPlanThreads(setup_threads);
 
@@ -1815,13 +1822,16 @@ void Postprocessing::run_locres(int rank, int size)
 		MPI_Barrier(MPI_COMM_WORLD);
 }
 
-void Postprocessing::run()
+void Postprocessing::run(int rank, int size)
 {
+	// Threads of the Fourier transforms and, through relionBulkThreads(), of the loops over the maps
+	const int threads = (locres_threads > 0) ? locres_threads : std::max(1, omp_get_num_procs() / ranksOnThisNode(rank, size));
+	relionFftwPlanThreads(threads);
+
 	// Read input maps and perform some checks
 	initialise();
 
 	const int nt = relionBulkThreads(MULTIDIM_SIZE(I1()));
-	relionFftwPlanThreads(nt);
 
 	// For amplitude correlation curves: first do radial amplitude correction for non-uniform angular distributions
 	if (do_ampl_corr)

@@ -384,6 +384,48 @@ FftwBackgroundScope::~FftwBackgroundScope()
 	g_fftw_background.cv.notify_all();
 }
 
+FftLine::FftLine(int n, Kind kind): kind(kind), plan(NULL)
+{
+	std::vector<RFLOAT> a(2 * (size_t)n + 16), b(2 * (size_t)n + 16);
+	auto aligned = [](std::vector<RFLOAT> &v) { return (void*)(((uintptr_t)v.data() + 63) / 64 * 64); };
+	#pragma omp critical(FourierTransformer_fftw_plan)
+	{
+#if defined(RELION_HAVE_FFTW_THREADS) && !defined(MKLFFT)
+		const int old = g_fftw_threads_inited ? RFFTW(planner_nthreads)() : 0;
+		if (old > 1) RFFTW(plan_with_nthreads)(1);
+#endif
+		plan = (void*) planWith((kind == REAL_TO_COMPLEX) ? PLAN_R2C : (kind == COMPLEX_TO_REAL) ? PLAN_C2R : PLAN_C2C, 1, &n,
+		                        aligned(a), aligned(b), (kind == BACKWARD) ? FFTW_BACKWARD : FFTW_FORWARD, FFTW_ESTIMATE);
+#if defined(RELION_HAVE_FFTW_THREADS) && !defined(MKLFFT)
+		if (old > 1) RFFTW(plan_with_nthreads)(old);
+#endif
+	}
+	if (plan == NULL)
+		REPORT_ERROR("FftLine: FFTW cannot make a plan for a line of " + integerToString(n) + " values.");
+}
+
+FftLine::~FftLine()
+{
+	#pragma omp critical(FourierTransformer_fftw_plan)
+	RFFTW(destroy_plan)((rfftw_plan)plan);
+}
+
+void FftLine::execute(void *in, void *out) const
+{
+	if (kind == REAL_TO_COMPLEX)
+		RFFTW(execute_dft_r2c)((rfftw_plan)plan, (RFLOAT*)in, (rfftw_complex*)out);
+	else if (kind == COMPLEX_TO_REAL)
+		RFFTW(execute_dft_c2r)((rfftw_plan)plan, (rfftw_complex*)in, (RFLOAT*)out);
+	else
+		RFFTW(execute_dft)((rfftw_plan)plan, (rfftw_complex*)in, (rfftw_complex*)out);
+}
+
+bool relionPrunedFt()
+{
+	const char *e = getenv("RELION_PRUNED_FT");
+	return !(e != NULL && std::string(e) == "0");
+}
+
 void relionFftwSetPlanMode(bool measure, const std::string &wisdom_file, double timelimit_s)
 {
 	#pragma omp critical(FourierTransformer_fftw_plan)
@@ -783,16 +825,37 @@ void randomizePhasesBeyond(MultidimArray<RFLOAT> &v, int index)
 
 	transformer.FourierTransform(v, FT, false);
 
-	int index2 = index*index;
-	FOR_ALL_ELEMENTS_IN_FFTW_TRANSFORM(FT)
+	// The random phases are drawn by one thread in the order of the voxels, a few planes at a time, so they are the
+	// same at any thread count; the threads apply them.
+	const long int index2 = (long int)index * index;
+	const long int nx = XSIZE(FT), ny = YSIZE(FT), nz = ZSIZE(FT);
+	const int nt = relionBulkThreads(NZYXSIZE(FT));
+	const long int planes = std::min(nz, (long int)4 * nt);
+	std::vector<RFLOAT> phases((size_t)planes * ny * nx);
+	for (long int k0 = 0; k0 < nz; k0 += planes)
 	{
-		if (kp*kp + ip*ip + jp*jp >= index2)
+		const long int k1 = std::min(nz, k0 + planes);
+		for (long int k = k0; k < k1; k++)
+		for (long int i = 0; i < ny; i++)
 		{
-			RFLOAT mag = abs(DIRECT_A3D_ELEM(FT, k, i, j));
-			RFLOAT phas = rnd_unif(0., 2.*PI);
-			RFLOAT realval = mag * cos(phas);
-			RFLOAT imagval = mag * sin(phas);
-			DIRECT_A3D_ELEM(FT, k, i, j) = Complex(realval, imagval);
+			const long int kp = (k < nx) ? k : k - nz, ip = (i < nx) ? i : i - ny;
+			RFLOAT *row = &phases[((size_t)(k - k0) * ny + i) * nx];
+			for (long int j = 0; j < nx; j++)
+				if (kp*kp + ip*ip + j*j >= index2)
+					row[j] = rnd_unif(0., 2.*PI);
+		}
+		#pragma omp parallel for collapse(2) num_threads(nt) if(nt > 1)
+		for (long int k = k0; k < k1; k++)
+		for (long int i = 0; i < ny; i++)
+		{
+			const long int kp = (k < nx) ? k : k - nz, ip = (i < nx) ? i : i - ny;
+			const RFLOAT *row = &phases[((size_t)(k - k0) * ny + i) * nx];
+			for (long int j = 0; j < nx; j++)
+				if (kp*kp + ip*ip + j*j >= index2)
+				{
+					const RFLOAT mag = abs(DIRECT_A3D_ELEM(FT, k, i, j));
+					DIRECT_A3D_ELEM(FT, k, i, j) = Complex(mag * cos(row[j]), mag * sin(row[j]));
+				}
 		}
 	}
 

@@ -53,6 +53,8 @@
 #include "src/helix_report.h"
 #include "src/parallel_hint.h"
 #include <thread>
+#include <mutex>
+#include <exception>
 #ifdef __linux__
 #include <sched.h>
 #endif
@@ -3547,6 +3549,8 @@ void MlOptimiser::initialiseReferences()
                 }
                 diameter *= (RFLOAT)shortest / (RFLOAT)longest;
             }
+            const char *env_st = getenv("RELION_STARTUP_THREADS");
+            const int startup_threads = (env_st && std::string(env_st) == "0") ? 1 : nr_threads;
             for (unsigned i = 0; i < mymodel.nr_classes; i++)
             {
                 if (mymodel.pdf_class[i] > 0. || !do_som)
@@ -3556,19 +3560,19 @@ void MlOptimiser::initialiseReferences()
                     {
                         SomGraph::make_blobs_2d(
                                 blobs_pos, mymodel.Iref[i], 40,
-                                diameter, is_helical_segment);
+                                diameter, is_helical_segment, startup_threads);
                         SomGraph::make_blobs_2d(
                                 blobs_neg, mymodel.Iref[i], 40,
-                                diameter, is_helical_segment);
+                                diameter, is_helical_segment, startup_threads);
                     }
                     else
                     {
                         SomGraph::make_blobs_3d(
                                 blobs_pos, mymodel.Iref[i], 40,
-                                diameter, is_helical_segment);
+                                diameter, is_helical_segment, startup_threads);
                         SomGraph::make_blobs_3d(
                                 blobs_neg, mymodel.Iref[i], 40,
-                                diameter, is_helical_segment);
+                                diameter, is_helical_segment, startup_threads);
                     }
                     //Maintain standard deviation
                     RFLOAT std = SomGraph::std(mymodel.Iref[i]);
@@ -3687,14 +3691,18 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
     // The particles that take part, in the order of the serial loop below. Reading each image, masking
     // it and taking its power spectrum is independent from particle to particle, so it is done by
     // all threads, a block of particles at a time; the sums are then added up in the serial order,
-    // so that the result does not depend on the number of threads.
+    // so that the result does not depend on the number of threads. Without a reference (2D classification,
+    // initial model) the threads also prepare the transform and CTF that go into the starting references;
+    // the random angles are drawn and the back-projections done in the serial order. (Threading this case
+    // follows RELION-5 Neon, https://github.com/LabBMH/relion-5-neon.)
     bool parallel_done = false;
     {
+        const bool build_refs = (fn_ref == "None");
         const char *env_st = getenv("RELION_STARTUP_THREADS");
         const bool threads_allowed = !(env_st && std::string(env_st) == "0");
-        if (fn_ref != "None" && !mydata.is_tomo && !fresh_fixed && nr_threads > 1 && threads_allowed)
+        if (!mydata.is_tomo && !fresh_fixed && nr_threads > 1 && threads_allowed)
         {
-            std::vector<long int> selected;
+            std::vector<long int> selected, selected_sorted;
             {
                 std::vector<long> count_per_group(mymodel.nr_optics_groups, 0);
                 for (long int part_id_sorted = 0; part_id_sorted < mydata.numberOfParticles(); part_id_sorted++)
@@ -3703,6 +3711,7 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
                     long int og = mydata.getOpticsGroup(part_id);
                     if (count_per_group[og] >= minimum_nr_particles_sigma2_noise) continue;
                     selected.push_back(part_id);
+                    selected_sorted.push_back(part_id_sorted);
                     count_per_group[og]++;
                     bool all_full = true;
                     for (int i = 0; i < count_per_group.size(); i++)
@@ -3718,12 +3727,16 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
                 RFLOAT psi = 0., tilt = 0., bg_sum = 0., bg_sum2 = 0.;
                 bool check = false;
                 FileName fn_img;
+                // for the starting references
+                MultidimArray<Complex> Fimg;
+                MultidimArray<RFLOAT> Fctf;
+                RFLOAT ewald_radius = -1.;
             };
             const int nt = XMIPP_MIN((long int)nr_threads, (long int)selected.size());
             const size_t block = XMIPP_MAX(nt * 4, 16);
             std::vector<NoiseJob> jobs(XMIPP_MIN(block, selected.size()));
             const int spectral_size = (mymodel.ori_size / 2) + 1;
-            const bool check_norm_possible = !(mymodel.data_dim == 3) && verb > 0;
+            const bool check_norm_possible = !(mymodel.data_dim == 3) && verb > 0 && !dont_raise_norm_error;
             struct timeval t_start; gettimeofday(&t_start, NULL);
 
             // plans made by the worker threads are single-threaded; the main thread's setting comes back below
@@ -3791,8 +3804,10 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
                     if (job.check)
                     {
                         RFLOAT cyl_radius_pix = helical_tube_outer_diameter / (2. * my_pixel_size);
-                        RFLOAT sphere_radius_pix = particle_diameter / (2. * my_pixel_size);
-                        calculateBackgroundAvgStddev(img, job.bg_sum, job.bg_sum2, (int)(ROUND(sphere_radius_pix)), is_helical_segment,
+                        RFLOAT bg_radius_pix = particle_diameter / (2. * my_pixel_size);
+                        if (rectMaskAlongLength())   // as the serial loop below
+                            bg_radius_pix *= (RFLOAT)XMIPP_MIN(XSIZE(img()), YSIZE(img())) / (RFLOAT)XMIPP_MAX(XSIZE(img()), YSIZE(img()));
+                        calculateBackgroundAvgStddev(img, job.bg_sum, job.bg_sum2, (int)(ROUND(bg_radius_pix)), is_helical_segment,
                                                      cyl_radius_pix, tilt_prior, psi_prior, mymodel.isRect());
                     }
 
@@ -3803,7 +3818,7 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
                                     (helical_tube_outer_diameter / (2. * my_pixel_size)), width_mask_edge, NULL,
                                     rectMaskAlongLength(), helical_cylindrical_mask);   // as the serial loop below
                         else
-                            softMaskOutsideMap(img(), particle_diameter / (2. * my_pixel_size), width_mask_edge, NULL, mymodel.isRect());
+                            softMaskOutsideMap(img(), particle_diameter / (2. * my_pixel_size), width_mask_edge, NULL, mymodel.isRect(), rectMaskAlongLength());
                     }
 
                     if (fabs(my_pixel_size - mymodel.pixel_size) > 0.0001)
@@ -3857,6 +3872,45 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
                         }
                     }
                     ind_spectrum /= count;
+
+                    if (build_refs)
+                    {
+                        windowFT(FauxT, job.Fimg, wsum_model.current_size);
+                        CenterFFTbySign(job.Fimg);
+                        job.Fctf.resize(job.Fimg);
+                        job.Fctf.initConstant(1.);
+                        if (do_ctf_correction && mymodel.data_dim != 3)
+                        {
+                            CTF ctf;
+                            ctf.readByGroup(MDrow, &mydata.obsModel, 0);
+                            ctf.getFftwImage(job.Fctf, mymodel.imgX(), mymodel.imgY(), mymodel.pixel_size,
+                                             ctf_phase_flipped, only_flip_phases, intact_ctf_first_peak, true, do_ctf_padding);
+                            if (do_ewald)
+                            {
+                                ctf.applyWeightEwaldSphereCurvature_noAniso(job.Fctf, mymodel.ori_size, mymodel.ori_size, mymodel.pixel_size, particle_diameter);
+                                job.ewald_radius = wsum_model.current_size * mymodel.pixel_size / ctf.lambda;
+                            }
+                            FOR_ALL_DIRECT_ELEMENTS_IN_MULTIDIMARRAY(job.Fimg)
+                            {
+                                DIRECT_MULTIDIM_ELEM(job.Fimg, n) *= DIRECT_MULTIDIM_ELEM(job.Fctf, n);
+                                DIRECT_MULTIDIM_ELEM(job.Fctf, n) *= DIRECT_MULTIDIM_ELEM(job.Fctf, n);
+                            }
+                        }
+                    }
+                }
+            };
+
+            // An error in a worker (an unreadable image, missing priors) is reported by the main thread
+            std::exception_ptr worker_error;
+            std::mutex worker_error_mutex;
+            auto safe_work = [&](int tid, size_t first, size_t count, std::atomic<size_t> &next)
+            {
+                try { work(tid, first, count, next); }
+                catch (...)
+                {
+                    next = count;
+                    std::lock_guard<std::mutex> lock(worker_error_mutex);
+                    if (!worker_error) worker_error = std::current_exception();
                 }
             };
 
@@ -3866,9 +3920,10 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
                 std::atomic<size_t> next(0);
                 std::vector<std::thread> workers;
                 for (int t = 1; t < nt; t++)
-                    workers.emplace_back(work, t, first, count, std::ref(next));
-                work(0, first, count, next);
+                    workers.emplace_back(safe_work, t, first, count, std::ref(next));
+                safe_work(0, first, count, next);
                 for (auto &w : workers) w.join();
+                if (worker_error) std::rethrow_exception(worker_error);
 
                 // in the serial order
                 for (size_t j = 0; j < count; j++)
@@ -3891,6 +3946,23 @@ void MlOptimiser::calculateSumOfPowerSpectraAndAverageImage(MultidimArray<RFLOAT
                     wsum_model.sumw_group[optics_group] += 1.;
                     nr_particles_done++;
                     nr_particles_done_per_optics_group[optics_group]++;
+
+                    if (build_refs)
+                    {
+                        // the same random numbers, in the same order, as the serial loop below
+                        init_random_generator(random_seed + part_id);
+                        const bool is_helical_segment = (do_helical_refine) || ((mymodel.ref_dim == 2) && (helical_tube_outer_diameter > 0.));
+                        const RFLOAT rot = (mymodel.ref_dim == 2) ? 0. : rnd_unif() * 360.;
+                        RFLOAT tilt = 0., psi = job.psi;
+                        if (mymodel.ref_dim != 2) tilt = is_helical_segment ? job.tilt : rnd_unif() * 180.;
+                        if (!is_helical_segment) psi = rnd_unif() * 360.;
+                        Matrix2D<RFLOAT> A;
+                        Euler_angles2matrix(rot, tilt, psi, A, false);
+                        if (do_ewald && job.ewald_radius >= 0.) ewald_r_ewald_sphere = job.ewald_radius;
+                        const int iclass = selected_sorted[first + j] % mymodel.nr_classes;
+                        wsum_model.BPref[iclass].set2DFourierTransform(job.Fimg, A, &job.Fctf,
+                                do_ewald ? ewald_r_ewald_sphere : -1., do_ewald ? !is_reverse : true);
+                    }
                 }
                 // the average image: each pixel adds the particles in the serial order
                 {
@@ -7720,7 +7792,8 @@ void MlOptimiser::makeGoodHelixForEachRef()
                             tstep,
                             mymodel.helical_twist[iclass],
                             NULL,
-                            rectMaskAlongLength());
+                            rectMaskAlongLength(),
+                            nr_threads);
                 }
                 imposeHelicalSymmetryInRealSpace(
                         mymodel.Iref[ith_recons],

@@ -1,3 +1,4 @@
+#include "ctf_fit_kernel.h"
 #include "modular_ctf_optimisation.h"
 #include <src/jaz/optics/magnification_helper.h>
 #include <src/ctf.h>
@@ -224,6 +225,7 @@ double ModularCtfOptimisation::gradAndValue(
 	const bool fitBf = fit[BFactor];
 	const bool fitKf = fit[ScaleFactor];
 	const bool onlyDefocusAstig = !fitPh && !fitCs && !fitBf && !fitKf;
+	const bool simd = ctf_fit::useSimd();
 
 	#pragma omp parallel for num_threads(num_treads)
 	for (int p = 0; p < particle_count; p++)
@@ -250,7 +252,23 @@ double ModularCtfOptimisation::gradAndValue(
 
 		double cost = partC0[p], sum[CtfParamCount] = {};
 
-		if (onlyDefocusAstig && bf == 0.0)
+		if (simd)
+		{
+			const ctf_fit::Pixels px = {n, u2v, a1v, a2v, obsModel->hasEvenZernike? gov : 0};
+			const ctf_fit::Params q = {ph, dz, a1, a2, cs, bf, kf};
+			ctf_fit::Sums s = {};
+			ctf_fit::addAvx2(px, Ap, Bp, q, s);
+
+			cost += s.cost;
+			sum[Phase] = s.ph;
+			sum[Defocus] = s.dz;
+			sum[Astigmatism1] = s.a1;
+			sum[Astigmatism2] = s.a2;
+			sum[SphericalAberration] = s.cs;
+			sum[BFactor] = s.bf;
+			sum[ScaleFactor] = s.kf;
+		}
+		else if (onlyDefocusAstig && bf == 0.0)
 		{
 			double sDz = 0.0, sA1 = 0.0, sA2 = 0.0;
 			if (fitDz && fitA1 && fitA2)

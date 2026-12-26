@@ -178,6 +178,26 @@ public:
 // Threads for RELION's own loops over an array of n elements: as many as FFTW plans with (one inside
 // the particle loop, all outside), and one for small arrays
 int relionBulkThreads(size_t n);
+// A single-threaded, unnormalised transform of one line of n values, from one array to another.
+// One plan serves all threads: execute() may be called by several at once, each on its own arrays, which must
+// be aligned to 16 bytes. REAL_TO_COMPLEX: n real numbers to n/2+1 complex ones. COMPLEX_TO_REAL: the other
+// way (its input is overwritten). FORWARD, BACKWARD: n complex numbers to n complex numbers.
+class FftLine
+{
+public:
+	enum Kind { REAL_TO_COMPLEX, COMPLEX_TO_REAL, FORWARD, BACKWARD };
+	FftLine(int n, Kind kind);
+	~FftLine();
+	void execute(void *in, void *out) const;
+	FftLine(const FftLine&) = delete;
+	FftLine& operator=(const FftLine&) = delete;
+private:
+	Kind kind;
+	void *plan;
+};
+// On the CPU, padded 3D maps are transformed line by line, without the lines that are zero or not needed
+// (Projector::prunedTransform, BackProjector::prunedInverse). RELION_PRUNED_FT=0 transforms the whole padded map.
+bool relionPrunedFt();
 // Measured FFTW plans with a wisdom file (RELION_FFTW_PLANS=measure, see fftw.cpp); for tests
 void relionFftwSetPlanMode(bool measure, const std::string &wisdom_file, double timelimit_s = 30.);
 

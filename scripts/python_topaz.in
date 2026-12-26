@@ -31,6 +31,11 @@ fi
 # ships itself, so allow them - for Topaz only, not for the rest of the env.
 export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
 
+# RELION keeps one of these processes for all its calls (src/python_server.h; RELION_PYTHON_SERVER=0 turns that off)
+if [ "$1" = "--relion-server" ]; then
+  exec "$python_executable" "$(dirname "$0")/relion_python_server.py" topaz
+fi
+
 # Run the Python script with forwarded arguments
 "$python_executable" -c "import re, sys; from topaz.main import main; sys.argv[0] = re.sub(r'(-script\.pyw|\.exe)?$', '', sys.argv[0]); sys.exit(main())" "$@"
 

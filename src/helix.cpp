@@ -125,6 +125,11 @@ void makeHelicalSymmetryList(
 	return;
 };
 
+static bool hasCentredOrigin(const MultidimArray<RFLOAT>& v)
+{
+	return (STARTINGZ(v) == FIRST_XMIPP_INDEX(ZSIZE(v))) && (STARTINGY(v) == FIRST_XMIPP_INDEX(YSIZE(v))) && (STARTINGX(v) == FIRST_XMIPP_INDEX(XSIZE(v)));
+}
+
 bool calcCCofHelicalSymmetry(
 		const MultidimArray<RFLOAT>& v,
 		RFLOAT r_min_pix,
@@ -141,7 +146,7 @@ bool calcCCofHelicalSymmetry(
 	//std::vector<RFLOAT> sin_rec, cos_rec, dev_voxel, dev_chunk;
 	std::vector<RFLOAT> sin_rec, cos_rec;
 
-	if ( (STARTINGZ(v) != FIRST_XMIPP_INDEX(ZSIZE(v))) || (STARTINGY(v) != FIRST_XMIPP_INDEX(YSIZE(v))) || (STARTINGX(v) != FIRST_XMIPP_INDEX(XSIZE(v))) )
+	if (!hasCentredOrigin(v))
 		REPORT_ERROR("helix.cpp::calcCCofHelicalSymmetry(): The origin of input 3D MultidimArray is not at the center (use v.setXmippOrigin() before calling this function)!");
 
 	// Check r_max
@@ -173,15 +178,14 @@ bool calcCCofHelicalSymmetry(
 
 	// Test a chunk of Z length = rise
 	//dev_chunk.clear();
-	// Iterate through all coordinates on Z, Y and then X axes
-	FOR_ALL_ELEMENTS_IN_ARRAY3D(v)
+	// Iterate through the coordinates on Z, Y and then X axes: only the planes of the chunk, and the square around r_max_pix
+	const long int k_last = XMIPP_MIN(startZ + (FLOOR(rise_pix)), finishZ);
+	const long int r_box = CEIL(XMIPP_MAX(r_max_pix, 0.));
+	for (long int k = XMIPP_MAX(STARTINGZ(v), startZ); k <= XMIPP_MIN(FINISHINGZ(v), k_last); k++)
+	for (long int i = XMIPP_MAX(STARTINGY(v), -r_box); i <= XMIPP_MIN(FINISHINGY(v), r_box); i++)
+	for (long int j = XMIPP_MAX(STARTINGX(v), -r_box); j <= XMIPP_MIN(FINISHINGX(v), r_box); j++)
 	{
 		RFLOAT xp, yp, zp, fx, fy, fz;
-
-		// Test a chunk of Z length = rise
-		// for(idz = startZ; (idz <= (startZ + ((int)(floor(rise_pix))))) && (idz <= finishZ); idz++)
-		if ( (k < startZ) || (k > (startZ + (FLOOR(rise_pix)))) || (k > finishZ) )
-			continue;
 
 		dist_r_pix = sqrt(i * i + j * j);
 		if ( (dist_r_pix < r_min_pix) || (dist_r_pix > r_max_pix) )
@@ -309,10 +313,13 @@ bool localSearchHelicalSymmetry(
 		RFLOAT twist_inistep_deg,
 		RFLOAT& twist_refined_deg,
 		std::ostream* o_ptr,
-		bool ellipsoid_mask)
+		bool ellipsoid_mask,
+		int threads)
 {
+	if (threads <= 0)
+		threads = omp_get_max_threads();
 	// TODO: whether iterations can exit & this function works for negative twist
-	int iter, box_len, nr_asym_voxels, nr_rise_samplings, nr_twist_samplings, nr_min_samplings, nr_max_samplings, best_id, iter_not_converged;
+	int iter, box_len, nr_rise_samplings, nr_twist_samplings, nr_min_samplings, nr_max_samplings, best_id, iter_not_converged;
 	RFLOAT r_min_pix, r_max_pix, best_dev, err_max;
 	RFLOAT rise_min_pix, rise_max_pix, rise_step_pix, rise_inistep_pix, twist_step_deg, rise_refined_pix;
 	RFLOAT rise_local_min_pix, rise_local_max_pix, twist_local_min_deg, twist_local_max_deg;
@@ -453,31 +460,42 @@ bool localSearchHelicalSymmetry(
 		if (helical_symmetry_list.size() < 1)
 			REPORT_ERROR("helix.cpp::localSearchHelicalSymmetry(): BUG No helical symmetries are found in the search list!");
 
+		// The symmetries that were not calculated before, spread over the threads. One thread does all of one
+		// symmetry, in the order of the voxels, so the result is the same at any thread count.
+		std::vector<int> todo;
+		for (int ii = 0; ii < helical_symmetry_list.size(); ii++)
+			if (helical_symmetry_list[ii].dev > (1e30))
+				todo.push_back(ii);
+		if (!todo.empty() && !hasCentredOrigin(v)) // (an error must not be thrown inside the parallel loop)
+			REPORT_ERROR("helix.cpp::localSearchHelicalSymmetry(): The origin of input 3D MultidimArray is not at the center (use v.setXmippOrigin() before calling this function)!");
+		const int nt = (int)std::min((size_t)threads, todo.size());
+		#pragma omp parallel for schedule(dynamic) num_threads(nt) if(nt > 1)
+		for (int t = 0; t < (int)todo.size(); t++)
+		{
+			// TODO: please check this!!!
+			HelicalSymmetryItem &item = helical_symmetry_list[todo[t]];
+			int nr_asym_voxels;
+			calcCCofHelicalSymmetry(
+					v,
+					r_min_pix,
+					r_max_pix,
+					z_percentage,
+					item.rise_pix,
+					item.twist_deg,
+					item.dev,
+					nr_asym_voxels);
+		}
+
 		best_dev = (1e30);
 		best_id = -1;
+		size_t next_new = 0;
 		for (int ii = 0; ii < helical_symmetry_list.size(); ii++)
 		{
-			// If this symmetry is not calculated before
-			if (helical_symmetry_list[ii].dev > (1e30))
-			{
-				// TODO: please check this!!!
-				calcCCofHelicalSymmetry(
-						v,
-						r_min_pix,
-						r_max_pix,
-						z_percentage,
-						helical_symmetry_list[ii].rise_pix,
-						helical_symmetry_list[ii].twist_deg,
-						helical_symmetry_list[ii].dev,
-						nr_asym_voxels);
-				if (o_ptr != NULL)
-					(*o_ptr) << " NEW" << std::flush;
-			}
-			else
-			{
-				if (o_ptr != NULL)
-					(*o_ptr) << " OLD" << std::flush;
-			}
+			const bool is_new = next_new < todo.size() && todo[next_new] == ii;
+			if (is_new)
+				next_new++;
+			if (o_ptr != NULL)
+				(*o_ptr) << (is_new ? " NEW" : " OLD") << std::flush;
 
 			if (helical_symmetry_list[ii].dev < best_dev)
 			{
